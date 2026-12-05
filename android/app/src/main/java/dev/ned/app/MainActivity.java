@@ -4,59 +4,84 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.text.InputType;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
-public final class MainActivity extends Activity implements EditorView.Listener {
-    private static final int REQ_OPEN = 1, REQ_SAVE = 2;
+public final class MainActivity extends Activity implements EditorView.Listener, ProjectPanel.Host {
+    private static final int REQ_OPEN = 1, REQ_SAVE = 2, REQ_TREE = 3;
     private static final int MAX_BYTES = 8 * 1024 * 1024;
     private static final int PANEL = 0xFF181825, BTN = 0xFF313244, BTN_FG = 0xFFCDD6F4;
+    private static final int TAB_ON = 0xFF1E1E2E, TAB_OFF = 0xFF11111B, SHIFT_ON = 0xFF7F5FB5;
 
-    private long h;
+    /** One open file = one Rust editor instance. */
+    private static final class Doc {
+        long h;
+        Uri uri;
+        String name;
+        boolean crlf;
+        int savedVersion;
+        float sx, sy;
+        LinearLayout tab;
+        TextView label;
+
+        boolean dirty() {
+            return Native.version(h) != savedVersion;
+        }
+    }
+
+    private final List<Doc> docs = new ArrayList<>();
+    private Doc cur;
+    private Doc pendingSave;
     private EditorView ev;
     private TextView status;
-    private Uri uri;
-    private String name = "untitled.txt";
-    private boolean crlf;
-    private int savedVersion;
-    private boolean discarded;
+    private LinearLayout tabRow;
+    private HorizontalScrollView tabScroll;
+    private ProjectPanel panel;
     private LinearLayout findBar;
     private EditText findField, replaceField;
     private CheckBox caseBox;
+    private Button shiftBtn;
+    private boolean discarded;
+
+    // ---------------------------------------------------------------- lifecycle
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        h = Native.create();
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         getWindow().setStatusBarColor(PANEL);
         getWindow().setNavigationBarColor(PANEL);
 
         ev = new EditorView(this);
-        ev.setHandle(h);
         ev.listener = this;
 
         LinearLayout root = new LinearLayout(this);
@@ -64,8 +89,9 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         root.setBackgroundColor(PANEL);
 
         LinearLayout top = new LinearLayout(this);
-        addButton(top, "New", v -> confirmDiscard(this::newDoc));
-        addButton(top, "Open", v -> confirmDiscard(this::openDoc));
+        addButton(top, "New", v -> newDocument("untitled.txt", null, "", false, false));
+        addButton(top, "Open", v -> openDoc());
+        addButton(top, "Files", v -> togglePanel());
         addButton(top, "Save", v -> save());
         addButton(top, "Undo", v -> ev.doUndo());
         addButton(top, "Redo", v -> ev.doRedo());
@@ -75,15 +101,32 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         addButton(top, "Cut", v -> ev.cut());
         addButton(top, "Paste", v -> ev.paste());
         root.addView(scroller(top));
+
+        tabRow = new LinearLayout(this);
+        tabScroll = scroller(tabRow);
+        root.addView(tabScroll);
+
         root.addView(buildFindBar());
 
-        root.addView(ev, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        FrameLayout body = new FrameLayout(this);
+        body.addView(ev, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        panel = new ProjectPanel(this, this);
+        panel.setVisibility(View.GONE);
+        panel.setElevation(dp(8));
+        body.addView(panel, new FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
+        root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout keys = new LinearLayout(this);
         addButton(keys, "◀", v -> ev.doMove(0));
         addButton(keys, "▶", v -> ev.doMove(1));
         addButton(keys, "▲", v -> ev.doMove(2));
         addButton(keys, "▼", v -> ev.doMove(3));
+        shiftBtn = addButton(keys, "Shift", v -> {
+            ev.shiftSticky = !ev.shiftSticky;
+            shiftBtn.setBackgroundColor(ev.shiftSticky ? SHIFT_ON : BTN);
+        });
+        addButton(keys, "Home", v -> ev.doMove(4));
+        addButton(keys, "End", v -> ev.doMove(5));
         addButton(keys, "Tab", v -> ev.typeText("    "));
         String[] syms = {"{", "}", "(", ")", "[", "]", ";", ":", "\"", "'", "=", "<", ">", "/", "\\", "|",
                 "&", "!", "#", "_", "-", "+", "*", "$", "%", "?", "~", "`", "@", "^", ".", ","};
@@ -98,11 +141,94 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         root.addView(status);
 
         setContentView(root);
-        restoreOrOpen();
-        updateStatus();
+
+        restoreSession();
+        Intent in = getIntent();
+        if (in != null && in.getData() != null
+                && (Intent.ACTION_VIEW.equals(in.getAction()) || Intent.ACTION_EDIT.equals(in.getAction()))) {
+            openUri(in.getData());
+        }
+        if (docs.isEmpty()) newDocument("untitled.txt", null, "", false, false);
     }
 
-    // ---- find / replace ----
+    @Override protected void onStop() {
+        super.onStop();
+        if (!discarded) saveSession();
+    }
+
+    @Override protected void onDestroy() {
+        super.onDestroy();
+        if (isFinishing()) {
+            ev.setHandle(0);
+            for (Doc d : docs) Native.free(d.h);
+            docs.clear();
+        }
+    }
+
+    @Override public void onBackPressed() {
+        if (panel.getVisibility() == View.VISIBLE) {
+            panel.setVisibility(View.GONE);
+            return;
+        }
+        int dirty = 0;
+        for (Doc d : docs) if (d.dirty()) dirty++;
+        if (dirty == 0) {
+            super.onBackPressed();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setMessage("Discard unsaved changes in " + dirty + " file(s)?")
+                .setPositiveButton("Discard", (d, w) -> {
+                    discarded = true;
+                    clearSession();
+                    finish();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ---------------------------------------------------------------- UI helpers
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private HorizontalScrollView scroller(LinearLayout row) {
+        row.setPadding(dp(4), dp(3), dp(4), dp(3));
+        HorizontalScrollView sv = new HorizontalScrollView(this);
+        sv.setHorizontalScrollBarEnabled(false);
+        sv.setBackgroundColor(PANEL);
+        sv.addView(row);
+        return sv;
+    }
+
+    private Button addButton(LinearLayout row, String label, View.OnClickListener l) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextSize(13);
+        btn.setTextColor(BTN_FG);
+        btn.setBackgroundColor(BTN);
+        btn.setMinWidth(0);
+        btn.setMinimumWidth(dp(40));
+        btn.setMinHeight(0);
+        btn.setMinimumHeight(dp(38));
+        btn.setPadding(dp(12), 0, dp(12), 0);
+        btn.setGravity(Gravity.CENTER);
+        btn.setFocusable(false);                 // keep the keyboard attached to the editor
+        btn.setFocusableInTouchMode(false);
+        btn.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        row.addView(btn, lp);
+        return btn;
+    }
+
+    private void togglePanel() {
+        panel.setVisibility(panel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+    }
+
+    // ---------------------------------------------------------------- find / replace
 
     private EditText field(String hint) {
         EditText t = new EditText(this);
@@ -128,13 +254,13 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         r1.setGravity(Gravity.CENTER_VERTICAL);
         findField = field("Find");
         r1.addView(findField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        addButton(r1, "\u25C0", v -> runFind(false));
-        addButton(r1, "\u25B6", v -> runFind(true));
+        addButton(r1, "◀", v -> runFind(false));
+        addButton(r1, "▶", v -> runFind(true));
         caseBox = new CheckBox(this);
         caseBox.setText("Aa");
         caseBox.setTextColor(BTN_FG);
         r1.addView(caseBox);
-        addButton(r1, "\u2715", v -> toggleFind());
+        addButton(r1, "✕", v -> toggleFind());
         findBar.addView(r1);
 
         LinearLayout r2 = new LinearLayout(this);
@@ -182,46 +308,102 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         if (findBar.getVisibility() != View.VISIBLE) toggleFind();
     }
 
-    // ---- UI helpers ----
+    // ---------------------------------------------------------------- documents and tabs
 
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
+    private static String extOf(String n) {
+        int dot = n.lastIndexOf('.');
+        return dot < 0 ? "" : n.substring(dot + 1);
     }
 
-    private HorizontalScrollView scroller(LinearLayout row) {
-        row.setPadding(dp(4), dp(3), dp(4), dp(3));
-        HorizontalScrollView sv = new HorizontalScrollView(this);
-        sv.setHorizontalScrollBarEnabled(false);
-        sv.setBackgroundColor(PANEL);
-        sv.addView(row);
-        return sv;
+    private String tabText(Doc d) {
+        return (d.dirty() ? "● " : "") + d.name;
     }
 
-    private void addButton(LinearLayout row, String label, View.OnClickListener l) {
-        Button btn = new Button(this);
-        btn.setText(label);
-        btn.setAllCaps(false);
-        btn.setTextSize(13);
-        btn.setTextColor(BTN_FG);
-        btn.setBackgroundColor(BTN);
-        btn.setMinWidth(0);
-        btn.setMinimumWidth(dp(40));
-        btn.setMinHeight(0);
-        btn.setMinimumHeight(dp(38));
-        btn.setPadding(dp(12), 0, dp(12), 0);
-        btn.setGravity(Gravity.CENTER);
-        btn.setFocusable(false);                 // keep the keyboard attached to the editor
-        btn.setFocusableInTouchMode(false);
-        btn.setOnClickListener(l);
+    private void newDocument(String name, Uri uri, String text, boolean crlf, boolean unsaved) {
+        Doc d = new Doc();
+        d.h = Native.create();
+        d.uri = uri;
+        d.name = name;
+        d.crlf = crlf;
+        Native.setText(d.h, text, extOf(name));
+        d.savedVersion = unsaved ? Native.version(d.h) - 1 : Native.version(d.h);
+        d.tab = new LinearLayout(this);
+        d.tab.setGravity(Gravity.CENTER_VERTICAL);
+        d.label = new TextView(this);
+        d.label.setTextSize(13);
+        d.label.setTextColor(BTN_FG);
+        d.label.setSingleLine(true);
+        d.label.setPadding(dp(12), dp(8), dp(6), dp(8));
+        d.label.setText(tabText(d));
+        TextView close = new TextView(this);
+        close.setText("✕");
+        close.setTextSize(12);
+        close.setTextColor(0xFF9399B2);
+        close.setPadding(dp(6), dp(8), dp(12), dp(8));
+        d.tab.addView(d.label);
+        d.tab.addView(close);
+        d.label.setOnClickListener(v -> switchTo(d));
+        close.setOnClickListener(v -> closeDoc(d));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(dp(2), 0, dp(2), 0);
-        row.addView(btn, lp);
+        tabRow.addView(d.tab, lp);
+        docs.add(d);
+        switchTo(d);
     }
 
-    // ---- document state ----
+    private void switchTo(Doc d) {
+        if (cur != null) {
+            cur.sx = ev.offX();
+            cur.sy = ev.offY();
+        }
+        cur = d;
+        ev.setHandle(d.h);
+        ev.setOffsets(d.sx, d.sy);
+        for (Doc x : docs) x.tab.setBackgroundColor(x == d ? TAB_ON : TAB_OFF);
+        tabScroll.post(() -> tabScroll.smoothScrollTo(Math.max(0, d.tab.getLeft() - dp(40)), 0));
+        updateStatus();
+    }
 
-    private boolean dirty() {
-        return Native.version(h) != savedVersion;
+    private void closeDoc(Doc d) {
+        if (d.dirty()) {
+            new AlertDialog.Builder(this)
+                    .setMessage("Discard unsaved changes in " + d.name + "?")
+                    .setPositiveButton("Discard", (x, w) -> removeDoc(d))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        } else {
+            removeDoc(d);
+        }
+    }
+
+    private void removeDoc(Doc d) {
+        int i = docs.indexOf(d);
+        if (i < 0) return;
+        docs.remove(i);
+        tabRow.removeView(d.tab);
+        if (docs.isEmpty()) {
+            cur = null;
+            ev.setHandle(0);
+            Native.free(d.h);
+            newDocument("untitled.txt", null, "", false, false);
+            return;
+        }
+        if (d == cur) {
+            cur = null;
+            switchTo(docs.get(Math.min(i, docs.size() - 1)));
+        }
+        Native.free(d.h);
+    }
+
+    private void updateLabel(Doc d) {
+        d.label.setText(tabText(d));
+    }
+
+    private void updateStatus() {
+        if (cur == null) return;
+        updateLabel(cur);
+        status.setText(cur.name + "    Ln " + (Native.cursorLine(cur.h) + 1) + ", Col " + (Native.cursorCol(cur.h) + 1)
+                + "    " + Native.lineCount(cur.h) + " lines");
     }
 
     @Override public void onChanged() {
@@ -232,33 +414,7 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         save();
     }
 
-    private void updateStatus() {
-        status.setText((dirty() ? "● " : "") + name + "    Ln " + (Native.cursorLine(h) + 1)
-                + ", Col " + (Native.cursorCol(h) + 1) + "    " + Native.lineCount(h) + " lines");
-    }
-
-    private void confirmDiscard(Runnable action) {
-        if (!dirty()) {
-            action.run();
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setMessage("Discard unsaved changes?")
-                .setPositiveButton("Discard", (d, w) -> action.run())
-                .setNegativeButton("Cancel", null)
-                .show();
-    }
-
-    private void newDoc() {
-        uri = null;
-        name = "untitled.txt";
-        crlf = false;
-        Native.setText(h, "", "txt");
-        savedVersion = Native.version(h);
-        clearDraft();
-        ev.resetView();
-        updateStatus();
-    }
+    // ---------------------------------------------------------------- file IO
 
     private void openDoc() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -269,17 +425,26 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         startActivityForResult(i, REQ_OPEN);
     }
 
+    @Override public void pickFolder() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(i, REQ_TREE);
+    }
+
     private void save() {
-        if (uri == null) {
+        if (cur == null) return;
+        if (cur.uri == null) {
+            pendingSave = cur;
             Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("text/plain");
-            i.putExtra(Intent.EXTRA_TITLE, name);
+            i.putExtra(Intent.EXTRA_TITLE, cur.name);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             startActivityForResult(i, REQ_SAVE);
         } else {
-            write(uri);
+            write(cur, cur.uri);
         }
     }
 
@@ -294,11 +459,15 @@ public final class MainActivity extends Activity implements EditorView.Listener 
             // not every provider supports persistable grants
         }
         if (req == REQ_OPEN) {
-            load(u);
-        } else if (req == REQ_SAVE) {
-            uri = u;
-            name = displayName(u);
-            write(u);
+            openUri(u);
+        } else if (req == REQ_TREE) {
+            panel.setTree(u);
+            panel.setVisibility(View.VISIBLE);
+        } else if (req == REQ_SAVE && pendingSave != null && docs.contains(pendingSave)) {
+            pendingSave.uri = u;
+            pendingSave.name = displayName(u);
+            write(pendingSave, u);
+            pendingSave = null;
         }
     }
 
@@ -315,128 +484,181 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         return seg == null ? "untitled.txt" : seg;
     }
 
-    private static String extOf(String n) {
-        int dot = n.lastIndexOf('.');
-        return dot < 0 ? "" : n.substring(dot + 1);
-    }
-
-    private void load(Uri u) {
+    private byte[] readAll(Uri u) throws IOException {
         try (InputStream in = getContentResolver().openInputStream(u)) {
-            if (in == null) throw new java.io.IOException("cannot open");
+            if (in == null) throw new IOException("cannot open");
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[64 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
-                if (out.size() > MAX_BYTES) {
-                    Toast.makeText(this, "File is larger than 8 MB", Toast.LENGTH_LONG).show();
+                if (out.size() > MAX_BYTES) throw new IOException("file is larger than 8 MB");
+            }
+            return out.toByteArray();
+        }
+    }
+
+    /** Opens a file in a tab (or switches to it when it is already open). */
+    private void openUri(Uri u) {
+        for (Doc d : docs) {
+            if (u.equals(d.uri)) {
+                switchTo(d);
+                panel.setVisibility(View.GONE);
+                return;
+            }
+        }
+        try {
+            byte[] bytes = readAll(u);
+            for (int i = 0; i < Math.min(bytes.length, 8000); i++) {
+                if (bytes[i] == 0) {
+                    Toast.makeText(this, "Binary file - not opened", Toast.LENGTH_LONG).show();
                     return;
                 }
             }
-            String s = new String(out.toByteArray(), StandardCharsets.UTF_8);
-            uri = u;
-            name = displayName(u);
-            crlf = s.contains("\r\n");
-            Native.setText(h, s, extOf(name));
-            savedVersion = Native.version(h);
-            clearDraft();
-            ev.resetView();
-            updateStatus();
+            String s = new String(bytes, StandardCharsets.UTF_8);
+            // the empty untitled tab we start with is replaced by the first real file
+            Doc empty = null;
+            if (docs.size() == 1 && docs.get(0).uri == null && !docs.get(0).dirty()
+                    && Native.lineCount(docs.get(0).h) == 1 && Native.line(docs.get(0).h, 0).isEmpty()) {
+                empty = docs.get(0);
+            }
+            newDocument(displayName(u), u, s, s.contains("\r\n"), false);
+            if (empty != null) removeDoc(empty);
+            panel.setVisibility(View.GONE);
         } catch (Exception e) {
             Toast.makeText(this, "Open failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
-    private void write(Uri u) {
+    private void write(Doc d, Uri u) {
         try (OutputStream os = getContentResolver().openOutputStream(u, "wt")) {
-            if (os == null) throw new java.io.IOException("cannot open");
-            String s = Native.getText(h);
-            if (crlf) s = s.replace("\n", "\r\n");
+            if (os == null) throw new IOException("cannot open");
+            String s = Native.getText(d.h);
+            if (d.crlf) s = s.replace("\n", "\r\n");
             os.write(s.getBytes(StandardCharsets.UTF_8));
-            savedVersion = Native.version(h);
-            clearDraft();
-            updateStatus();
-            Toast.makeText(this, "Saved " + name, Toast.LENGTH_SHORT).show();
+            d.savedVersion = Native.version(d.h);
+            updateLabel(d);
+            if (d == cur) updateStatus();
+            Toast.makeText(this, "Saved " + d.name, Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Toast.makeText(this, "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
-    // ---- crash/kill safety: unsaved text is kept in a private draft ----
+    // ---------------------------------------------------------------- ProjectPanel.Host
 
-    private File draftFile() {
-        return new File(getFilesDir(), "draft.txt");
+    @Override public void openFile(Uri uri) {
+        openUri(uri);
     }
 
-    private SharedPreferences prefs() {
-        return getSharedPreferences("ned", Context.MODE_PRIVATE);
-    }
-
-    private void clearDraft() {
-        draftFile().delete();
-        prefs().edit().clear().apply();
-    }
-
-    @Override protected void onStop() {
-        super.onStop();
-        if (!discarded && dirty()) {
-            try (FileOutputStream f = new FileOutputStream(draftFile())) {
-                f.write(Native.getText(h).getBytes(StandardCharsets.UTF_8));
-                prefs().edit().putString("name", name).putString("uri", uri == null ? "" : uri.toString())
-                        .putBoolean("crlf", crlf).apply();
-            } catch (Exception ignored) {
-                // best effort
+    @Override public void fileRenamed(Uri oldUri, Uri newUri, String newName) {
+        for (Doc d : docs) {
+            if (oldUri.equals(d.uri)) {
+                d.uri = newUri;
+                d.name = newName;
+                updateLabel(d);
             }
         }
+        updateStatus();
     }
 
-    private void restoreOrOpen() {
-        Intent in = getIntent();
-        if (in != null && in.getData() != null
-                && (Intent.ACTION_VIEW.equals(in.getAction()) || Intent.ACTION_EDIT.equals(in.getAction()))) {
-            load(in.getData());
-            return;
+    @Override public void fileDeleted(Uri uri) {
+        for (Doc d : new ArrayList<>(docs)) {
+            if (uri.equals(d.uri)) removeDoc(d);
         }
-        File f = draftFile();
-        if (f.exists()) {
-            try (FileInputStream fi = new FileInputStream(f)) {
-                byte[] bytes = new byte[(int) Math.min(f.length(), MAX_BYTES)];
-                int off = 0, n;
-                while (off < bytes.length && (n = fi.read(bytes, off, bytes.length - off)) > 0) off += n;
-                name = prefs().getString("name", "untitled.txt");
-                String us = prefs().getString("uri", "");
-                uri = (us == null || us.isEmpty()) ? null : Uri.parse(us);
-                crlf = prefs().getBoolean("crlf", false);
-                Native.setText(h, new String(bytes, 0, off, StandardCharsets.UTF_8), extOf(name));
-                savedVersion = Native.version(h) - 1;   // restored text counts as unsaved
-                Toast.makeText(this, "Restored unsaved draft", Toast.LENGTH_SHORT).show();
-                return;
-            } catch (Exception ignored) {
-                // fall through to an empty document
+    }
+
+    // ---------------------------------------------------------------- session (survives the process being killed)
+
+    private File draftFile(int i) {
+        return new File(getFilesDir(), "draft_" + i + ".txt");
+    }
+
+    private void clearSession() {
+        File[] old = getFilesDir().listFiles((dir, n) -> n.startsWith("draft_"));
+        if (old != null) for (File f : old) f.delete();
+        getSharedPreferences("ned", Context.MODE_PRIVATE).edit().clear().apply();
+    }
+
+    private void saveSession() {
+        try {
+            clearSession();
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < docs.size(); i++) {
+                Doc d = docs.get(i);
+                boolean dirty = d.dirty();
+                if (!dirty && d.uri == null) continue;      // empty untitled: nothing worth keeping
+                JSONObject o = new JSONObject();
+                o.put("uri", d.uri == null ? "" : d.uri.toString());
+                o.put("name", d.name);
+                o.put("crlf", d.crlf);
+                o.put("dirty", dirty);
+                o.put("draft", i);
+                if (dirty) {
+                    try (FileOutputStream f = new FileOutputStream(draftFile(i))) {
+                        f.write(Native.getText(d.h).getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+                o.put("active", d == cur);
+                arr.put(o);
             }
-        }
-        Native.setText(h, "", "txt");
-        savedVersion = Native.version(h);
-    }
-
-    @Override public void onBackPressed() {
-        if (dirty()) {
-            confirmDiscard(() -> {
-                discarded = true;
-                clearDraft();
-                finish();
-            });
-        } else {
-            super.onBackPressed();
+            JSONObject root = new JSONObject();
+            root.put("docs", arr);
+            root.put("tree", panel.treeUri() == null ? "" : panel.treeUri().toString());
+            getSharedPreferences("ned", Context.MODE_PRIVATE).edit().putString("session", root.toString()).apply();
+        } catch (Exception ignored) {
+            // best effort
         }
     }
 
-    @Override protected void onDestroy() {
-        super.onDestroy();
-        if (isFinishing()) {
-            Native.free(h);
-            h = 0;
-            if (ev != null) ev.setHandle(0);
+    private void restoreSession() {
+        String json = getSharedPreferences("ned", Context.MODE_PRIVATE).getString("session", null);
+        if (json == null) return;
+        try {
+            JSONObject root = new JSONObject(json);
+            String tree = root.optString("tree", "");
+            if (!tree.isEmpty()) {
+                try {
+                    panel.setTree(Uri.parse(tree));
+                } catch (Exception ignored) {
+                    // folder permission may be gone
+                }
+            }
+            JSONArray arr = root.getJSONArray("docs");
+            Doc active = null;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                String us = o.optString("uri", "");
+                Uri u = us.isEmpty() ? null : Uri.parse(us);
+                String name = o.optString("name", "untitled.txt");
+                boolean crlf = o.optBoolean("crlf", false);
+                String text;
+                boolean unsaved = o.optBoolean("dirty", false);
+                if (unsaved) {
+                    File f = draftFile(o.optInt("draft", i));
+                    if (!f.exists()) continue;
+                    byte[] raw = new byte[(int) Math.min(f.length(), MAX_BYTES)];
+                    try (FileInputStream fi = new FileInputStream(f)) {
+                        int off = 0, n;
+                        while (off < raw.length && (n = fi.read(raw, off, raw.length - off)) > 0) off += n;
+                        text = new String(raw, 0, off, StandardCharsets.UTF_8);
+                    }
+                } else {
+                    try {
+                        text = new String(readAll(u), StandardCharsets.UTF_8);
+                    } catch (Exception e) {
+                        continue;   // file moved or permission lost
+                    }
+                }
+                newDocument(name, u, text, crlf, unsaved);
+                if (o.optBoolean("active", false)) active = cur;
+            }
+            if (active != null) switchTo(active);
+            if (docs.stream().anyMatch(Doc::dirty)) {
+                Toast.makeText(this, "Restored unsaved changes", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Exception ignored) {
+            // a corrupt session must never block startup
         }
     }
 }

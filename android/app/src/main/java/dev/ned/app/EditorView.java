@@ -41,6 +41,8 @@ final class EditorView extends View {
     private float gutterW, offX, offY, maxLineW;
     private int composing;
     private boolean selecting;
+    /** Toggled by the on-screen Shift button: arrow keys extend the selection while true. */
+    boolean shiftSticky;
     private final GestureDetector gestures;
     private final OverScroller scroller;
 
@@ -97,6 +99,20 @@ final class EditorView extends View {
 
     void setHandle(long handle) {
         h = handle;
+        composing = 0;
+        selecting = false;
+        maxLineW = 0;
+        scroller.forceFinished(true);
+        invalidate();
+    }
+
+    float offX() { return offX; }
+    float offY() { return offY; }
+
+    void setOffsets(float x, float y) {
+        offX = x;
+        offY = y;
+        invalidate();
     }
 
     // ---- public editing API (used by the activity and the soft keyboard) ----
@@ -128,7 +144,7 @@ final class EditorView extends View {
 
     void doUndo() { if (h != 0) { Native.undo(h); composing = 0; changed(); } }
     void doRedo() { if (h != 0) { Native.redo(h); composing = 0; changed(); } }
-    void doMove(int dir) { doMove(dir, false); }
+    void doMove(int dir) { doMove(dir, shiftSticky); }
     void doMove(int dir, boolean extend) { if (h != 0) { composing = 0; Native.move(h, dir, extend); changed(); } }
     void doBackspace() { if (h != 0) { Native.backspace(h); changed(); } }
     void doDelete() { if (h != 0) { Native.deleteFwd(h); changed(); } }
@@ -470,12 +486,12 @@ final class EditorView extends View {
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER: composing = 0; typeText("\n"); return true;
             case KeyEvent.KEYCODE_TAB: typeText("    "); return true;
-            case KeyEvent.KEYCODE_DPAD_LEFT: doMove(0, e.isShiftPressed()); return true;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: doMove(1, e.isShiftPressed()); return true;
-            case KeyEvent.KEYCODE_DPAD_UP: doMove(2, e.isShiftPressed()); return true;
-            case KeyEvent.KEYCODE_DPAD_DOWN: doMove(3, e.isShiftPressed()); return true;
-            case KeyEvent.KEYCODE_MOVE_HOME: doMove(4, e.isShiftPressed()); return true;
-            case KeyEvent.KEYCODE_MOVE_END: doMove(5, e.isShiftPressed()); return true;
+            case KeyEvent.KEYCODE_DPAD_LEFT: doMove(0, e.isShiftPressed() || shiftSticky); return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: doMove(1, e.isShiftPressed() || shiftSticky); return true;
+            case KeyEvent.KEYCODE_DPAD_UP: doMove(2, e.isShiftPressed() || shiftSticky); return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN: doMove(3, e.isShiftPressed() || shiftSticky); return true;
+            case KeyEvent.KEYCODE_MOVE_HOME: doMove(4, e.isShiftPressed() || shiftSticky); return true;
+            case KeyEvent.KEYCODE_MOVE_END: doMove(5, e.isShiftPressed() || shiftSticky); return true;
             default: break;
         }
         if (!e.isCtrlPressed() && !e.isAltPressed()) {
