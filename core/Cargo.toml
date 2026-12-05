@@ -1,0 +1,19 @@
+[package]
+name = "ned-core"
+version = "0.1.0"
+edition = "2021"
+description = "Ned editor core: text buffer, undo/redo, syntax highlighting, JNI bridge"
+
+[lib]
+name = "ned_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

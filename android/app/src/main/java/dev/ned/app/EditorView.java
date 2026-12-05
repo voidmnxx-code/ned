@@ -1,0 +1,385 @@
+package dev.ned.app;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.text.InputType;
+import android.util.TypedValue;
+import android.view.GestureDetector;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.OverScroller;
+
+/** Text view that draws straight from the Rust buffer; no TextView/EditText involved. */
+final class EditorView extends View {
+    interface Listener {
+        void onChanged();
+        void onSaveRequested();
+    }
+
+    private static final int BG = 0xFF1E1E2E, FG = 0xFFCDD6F4, CURLINE = 0xFF262637, CURSOR = 0xFFF5E0DC;
+    private static final int GUTTER_BG = 0xFF181825, GUTTER_FG = 0xFF6C7086;
+    // index = span kind (0 = plain)
+    private static final int[] KIND_COLORS = {
+        FG, 0xFFCBA6F7, 0xFFA6E3A1, 0xFF6C7086, 0xFFFAB387, 0xFFF9E2AF, 0xFF89B4FA
+    };
+
+    Listener listener;
+    private long h;
+    private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fill = new Paint();
+    private final float lineH, baseOff, density;
+    private float gutterW, offX, offY, maxLineW;
+    private int composing;
+    private final GestureDetector gestures;
+    private final OverScroller scroller;
+
+    EditorView(Context ctx) {
+        super(ctx);
+        density = ctx.getResources().getDisplayMetrics().density;
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        text.setTypeface(Typeface.MONOSPACE);
+        text.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 14, ctx.getResources().getDisplayMetrics()));
+        Paint.FontMetrics fm = text.getFontMetrics();
+        lineH = fm.descent - fm.ascent + dp(3);
+        baseOff = -fm.ascent + dp(1.5f);
+        scroller = new OverScroller(ctx);
+        gestures = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) {
+                scroller.forceFinished(true);
+                return true;
+            }
+            @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
+                offX += dx;
+                offY += dy;
+                clampScroll();
+                invalidate();
+                return true;
+            }
+            @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                scroller.fling((int) offX, (int) offY, (int) -vx, (int) -vy, 0, (int) maxX(), 0, (int) maxY());
+                postInvalidateOnAnimation();
+                return true;
+            }
+            @Override public boolean onSingleTapUp(MotionEvent e) {
+                requestFocus();
+                placeCursor(e.getX(), e.getY());
+                InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(EditorView.this, 0);
+                return true;
+            }
+        });
+    }
+
+    private float dp(float v) {
+        return v * density;
+    }
+
+    void setHandle(long handle) {
+        h = handle;
+    }
+
+    // ---- public editing API (used by the activity and the soft keyboard) ----
+
+    void resetView() {
+        offX = 0;
+        offY = 0;
+        maxLineW = 0;
+        composing = 0;
+        invalidate();
+    }
+
+    void typeText(String s) {
+        if (h == 0 || s.isEmpty()) return;
+        StringBuilder run = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\n' || c == '\r') {
+                if (run.length() > 0) { Native.insert(h, run.toString()); run.setLength(0); }
+                if (c == '\r' && i + 1 < s.length() && s.charAt(i + 1) == '\n') i++;
+                Native.newline(h);
+            } else {
+                run.append(c);
+            }
+        }
+        if (run.length() > 0) Native.insert(h, run.toString());
+        changed();
+    }
+
+    void doUndo() { if (h != 0) { Native.undo(h); composing = 0; changed(); } }
+    void doRedo() { if (h != 0) { Native.redo(h); composing = 0; changed(); } }
+    void doMove(int dir) { if (h != 0) { composing = 0; Native.move(h, dir); changed(); } }
+    void doBackspace() { if (h != 0) { Native.backspace(h); changed(); } }
+    void doDelete() { if (h != 0) { Native.deleteFwd(h); changed(); } }
+
+    private void changed() {
+        ensureCursorVisible();
+        invalidate();
+        if (listener != null) listener.onChanged();
+    }
+
+    private void dropComposing() {
+        for (; composing > 0; composing--) Native.backspace(h);
+    }
+
+    // ---- scrolling ----
+
+    private float maxY() {
+        return Math.max(0, Native.lineCount(h) * lineH + lineH * 2 - getHeight());
+    }
+
+    private float maxX() {
+        return Math.max(0, maxLineW - (getWidth() - gutterW - dp(6)) + dp(48));
+    }
+
+    private void clampScroll() {
+        offX = Math.max(0, Math.min(offX, maxX()));
+        offY = Math.max(0, Math.min(offY, maxY()));
+    }
+
+    @Override public void computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            offX = scroller.getCurrX();
+            offY = scroller.getCurrY();
+            clampScroll();
+            postInvalidateOnAnimation();
+        }
+    }
+
+    private void ensureCursorVisible() {
+        if (h == 0 || getHeight() == 0) return;
+        int line = Native.cursorLine(h);
+        float top = line * lineH;
+        if (top < offY) offY = top;
+        else if (top + lineH > offY + getHeight()) offY = top + lineH - getHeight();
+        String s = Native.line(h, line);
+        float cx = text.measureText(s, 0, cpToIndex(s, 0, Native.cursorCol(h)));
+        float view = getWidth() - gutterW - dp(6);
+        if (cx < offX) offX = Math.max(0, cx - dp(24));
+        else if (cx + dp(8) > offX + view) offX = cx + dp(8) - view;
+        maxLineW = Math.max(maxLineW, text.measureText(s));
+        clampScroll();
+    }
+
+    private void placeCursor(float x, float y) {
+        if (h == 0) return;
+        composing = 0;
+        int n = Native.lineCount(h);
+        int line = Math.max(0, Math.min(n - 1, (int) ((y + offY) / lineH)));
+        String s = Native.line(h, line);
+        float tx = x - (gutterW + dp(6)) + offX;
+        int idx = 0;
+        if (tx > 0) {
+            idx = text.breakText(s, true, tx, null);
+            if (idx < s.length()) {
+                int next = idx + Character.charCount(s.codePointAt(idx));
+                float w0 = text.measureText(s, 0, idx), w1 = text.measureText(s, 0, next);
+                if (tx - w0 > w1 - tx) idx = next;
+            }
+        }
+        Native.setCursor(h, line, s.codePointCount(0, idx));
+        changed();
+    }
+
+    // ---- drawing ----
+
+    /** UTF-16 index reached by advancing `cps` code points from `idx`. */
+    private static int cpToIndex(String s, int idx, int cps) {
+        int len = s.length();
+        while (cps > 0 && idx < len) {
+            idx += Character.charCount(s.codePointAt(idx));
+            cps--;
+        }
+        return idx;
+    }
+
+    private void drawStyledLine(Canvas c, String s, int[] sp, float x, float y) {
+        int len = s.length();
+        if (sp == null || sp.length < 3) {
+            text.setColor(FG);
+            c.drawText(s, 0, len, x, y, text);
+            return;
+        }
+        int pos = 0, cpPos = 0;
+        float cx = x;
+        for (int t = 0; t + 2 < sp.length; t += 3) {
+            int a = sp[t], b = sp[t + 1], kind = sp[t + 2];
+            if (a < cpPos) continue;
+            int ua = cpToIndex(s, pos, a - cpPos);
+            if (ua > pos) {
+                text.setColor(FG);
+                c.drawText(s, pos, ua, cx, y, text);
+                cx += text.measureText(s, pos, ua);
+            }
+            int ub = cpToIndex(s, ua, b - a);
+            text.setColor(KIND_COLORS[Math.max(0, Math.min(kind, KIND_COLORS.length - 1))]);
+            c.drawText(s, ua, ub, cx, y, text);
+            cx += text.measureText(s, ua, ub);
+            pos = ub;
+            cpPos = b;
+        }
+        if (pos < len) {
+            text.setColor(FG);
+            c.drawText(s, pos, len, cx, y, text);
+        }
+    }
+
+    @Override protected void onDraw(Canvas c) {
+        c.drawColor(BG);
+        if (h == 0) return;
+        int n = Native.lineCount(h);
+        text.setTextAlign(Paint.Align.LEFT);
+        gutterW = text.measureText("0") * Math.max(3, Integer.toString(n).length()) + dp(16);
+        int first = Math.max(0, (int) (offY / lineH));
+        int last = Math.min(n - 1, (int) ((offY + getHeight()) / lineH));
+        int curLine = Native.cursorLine(h), curCol = Native.cursorCol(h);
+        float left = gutterW + dp(6);
+
+        c.save();
+        c.clipRect(gutterW, 0, getWidth(), getHeight());
+        float cy = curLine * lineH - offY;
+        fill.setColor(CURLINE);
+        c.drawRect(gutterW, cy, getWidth(), cy + lineH, fill);
+        for (int i = first; i <= last; i++) {
+            String s = Native.line(h, i);
+            if (s == null) s = "";
+            float top = i * lineH - offY;
+            drawStyledLine(c, s, Native.spans(h, i), left - offX, top + baseOff);
+            if (i == curLine) {
+                float cx = left - offX + text.measureText(s, 0, cpToIndex(s, 0, curCol));
+                fill.setColor(CURSOR);
+                c.drawRect(cx, top + dp(1), cx + dp(2), top + lineH - dp(1), fill);
+            }
+        }
+        c.restore();
+
+        fill.setColor(GUTTER_BG);
+        c.drawRect(0, 0, gutterW, getHeight(), fill);
+        text.setTextAlign(Paint.Align.RIGHT);
+        for (int i = first; i <= last; i++) {
+            text.setColor(i == curLine ? FG : GUTTER_FG);
+            c.drawText(Integer.toString(i + 1), gutterW - dp(8), i * lineH - offY + baseOff, text);
+        }
+        text.setTextAlign(Paint.Align.LEFT);
+    }
+
+    @Override protected void onSizeChanged(int w, int hh, int ow, int oh) {
+        super.onSizeChanged(w, hh, ow, oh);
+        ensureCursorVisible();
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent e) {
+        return gestures.onTouchEvent(e);
+    }
+
+    // ---- keyboards ----
+
+    @Override public boolean onCheckIsTextEditor() {
+        return true;
+    }
+
+    @Override public InputConnection onCreateInputConnection(EditorInfo out) {
+        out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+        out.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        return new Conn(this);
+    }
+
+    private static final class Conn extends BaseInputConnection {
+        private final EditorView v;
+
+        Conn(EditorView v) {
+            super(v, false);
+            this.v = v;
+        }
+
+        @Override public boolean commitText(CharSequence t, int newCursor) {
+            v.dropComposing();
+            v.typeText(t.toString());
+            return true;
+        }
+
+        @Override public boolean setComposingText(CharSequence t, int newCursor) {
+            v.dropComposing();
+            String s = t.toString();
+            v.typeText(s);
+            v.composing = s.indexOf('\n') >= 0 ? 0 : s.codePointCount(0, s.length());
+            return true;
+        }
+
+        @Override public boolean finishComposingText() {
+            v.composing = 0;
+            return true;
+        }
+
+        @Override public boolean deleteSurroundingText(int before, int after) {
+            v.composing = 0;
+            for (int i = 0; i < before; i++) Native.backspace(v.h);
+            for (int i = 0; i < after; i++) Native.deleteFwd(v.h);
+            v.changed();
+            return true;
+        }
+
+        @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+            return deleteSurroundingText(before, after);
+        }
+
+        @Override public boolean sendKeyEvent(KeyEvent e) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) v.onKeyDown(e.getKeyCode(), e);
+            return true;
+        }
+
+        @Override public boolean performEditorAction(int action) {
+            v.typeText("\n");
+            return true;
+        }
+    }
+
+    @Override public boolean onKeyDown(int code, KeyEvent e) {
+        if (h == 0) return super.onKeyDown(code, e);
+        if (e.isCtrlPressed()) {
+            switch (code) {
+                case KeyEvent.KEYCODE_Z:
+                    if (e.isShiftPressed()) doRedo(); else doUndo();
+                    return true;
+                case KeyEvent.KEYCODE_Y: doRedo(); return true;
+                case KeyEvent.KEYCODE_S:
+                    if (listener != null) listener.onSaveRequested();
+                    return true;
+                case KeyEvent.KEYCODE_MOVE_HOME: doMove(6); return true;
+                case KeyEvent.KEYCODE_MOVE_END: doMove(7); return true;
+                default: break;
+            }
+        }
+        switch (code) {
+            case KeyEvent.KEYCODE_DEL: composing = 0; doBackspace(); return true;
+            case KeyEvent.KEYCODE_FORWARD_DEL: doDelete(); return true;
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER: composing = 0; typeText("\n"); return true;
+            case KeyEvent.KEYCODE_TAB: typeText("    "); return true;
+            case KeyEvent.KEYCODE_DPAD_LEFT: doMove(0); return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: doMove(1); return true;
+            case KeyEvent.KEYCODE_DPAD_UP: doMove(2); return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN: doMove(3); return true;
+            case KeyEvent.KEYCODE_MOVE_HOME: doMove(4); return true;
+            case KeyEvent.KEYCODE_MOVE_END: doMove(5); return true;
+            default: break;
+        }
+        if (!e.isCtrlPressed() && !e.isAltPressed()) {
+            int u = e.getUnicodeChar();
+            if (u > 0) {
+                composing = 0;
+                typeText(new String(Character.toChars(u)));
+                return true;
+            }
+        }
+        return super.onKeyDown(code, e);
+    }
+}
