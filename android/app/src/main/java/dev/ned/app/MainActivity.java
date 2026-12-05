@@ -13,7 +13,11 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.text.InputType;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -40,6 +44,9 @@ public final class MainActivity extends Activity implements EditorView.Listener 
     private boolean crlf;
     private int savedVersion;
     private boolean discarded;
+    private LinearLayout findBar;
+    private EditText findField, replaceField;
+    private CheckBox caseBox;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -62,7 +69,13 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         addButton(top, "Save", v -> save());
         addButton(top, "Undo", v -> ev.doUndo());
         addButton(top, "Redo", v -> ev.doRedo());
+        addButton(top, "Find", v -> toggleFind());
+        addButton(top, "All", v -> ev.selectAll());
+        addButton(top, "Copy", v -> ev.copy());
+        addButton(top, "Cut", v -> ev.cut());
+        addButton(top, "Paste", v -> ev.paste());
         root.addView(scroller(top));
+        root.addView(buildFindBar());
 
         root.addView(ev, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -87,6 +100,86 @@ public final class MainActivity extends Activity implements EditorView.Listener 
         setContentView(root);
         restoreOrOpen();
         updateStatus();
+    }
+
+    // ---- find / replace ----
+
+    private EditText field(String hint) {
+        EditText t = new EditText(this);
+        t.setHint(hint);
+        t.setHintTextColor(0xFF6C7086);
+        t.setTextColor(BTN_FG);
+        t.setTextSize(14);
+        t.setSingleLine(true);
+        t.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        t.setBackgroundColor(0xFF11111B);
+        t.setPadding(dp(8), dp(6), dp(8), dp(6));
+        return t;
+    }
+
+    private View buildFindBar() {
+        findBar = new LinearLayout(this);
+        findBar.setOrientation(LinearLayout.VERTICAL);
+        findBar.setPadding(dp(4), dp(3), dp(4), dp(3));
+        findBar.setBackgroundColor(PANEL);
+        findBar.setVisibility(View.GONE);
+
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setGravity(Gravity.CENTER_VERTICAL);
+        findField = field("Find");
+        r1.addView(findField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        addButton(r1, "\u25C0", v -> runFind(false));
+        addButton(r1, "\u25B6", v -> runFind(true));
+        caseBox = new CheckBox(this);
+        caseBox.setText("Aa");
+        caseBox.setTextColor(BTN_FG);
+        r1.addView(caseBox);
+        addButton(r1, "\u2715", v -> toggleFind());
+        findBar.addView(r1);
+
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setGravity(Gravity.CENTER_VERTICAL);
+        replaceField = field("Replace with");
+        r2.addView(replaceField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        addButton(r2, "Replace", v -> {
+            String q = findField.getText().toString();
+            if (!q.isEmpty() && ev.replaceCurrent(q, replaceField.getText().toString(), caseBox.isChecked())) updateStatus();
+        });
+        addButton(r2, "All", v -> {
+            String q = findField.getText().toString();
+            if (q.isEmpty()) return;
+            int n = ev.replaceAll(q, replaceField.getText().toString(), caseBox.isChecked());
+            Toast.makeText(this, n + " replaced", Toast.LENGTH_SHORT).show();
+        });
+        findBar.addView(r2);
+        return findBar;
+    }
+
+    private void runFind(boolean forward) {
+        String q = findField.getText().toString();
+        if (q.isEmpty()) return;
+        if (!ev.find(q, forward, caseBox.isChecked())) {
+            Toast.makeText(this, "Not found", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void toggleFind() {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (findBar.getVisibility() == View.VISIBLE) {
+            findBar.setVisibility(View.GONE);
+            ev.requestFocus();
+            return;
+        }
+        findBar.setVisibility(View.VISIBLE);
+        String sel = ev.selectedText();
+        if (!sel.isEmpty() && sel.indexOf('\n') < 0) findField.setText(sel);
+        findField.requestFocus();
+        findField.selectAll();
+        if (imm != null) imm.showSoftInput(findField, 0);
+    }
+
+    @Override public void onFindRequested() {
+        if (findBar.getVisibility() != View.VISIBLE) toggleFind();
     }
 
     // ---- UI helpers ----

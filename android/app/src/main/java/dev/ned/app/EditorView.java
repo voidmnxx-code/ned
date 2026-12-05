@@ -1,5 +1,7 @@
 package dev.ned.app;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -21,9 +23,10 @@ final class EditorView extends View {
     interface Listener {
         void onChanged();
         void onSaveRequested();
+        void onFindRequested();
     }
 
-    private static final int BG = 0xFF1E1E2E, FG = 0xFFCDD6F4, CURLINE = 0xFF262637, CURSOR = 0xFFF5E0DC;
+    private static final int SEL = 0xFF45475A, BG = 0xFF1E1E2E, FG = 0xFFCDD6F4, CURLINE = 0xFF262637, CURSOR = 0xFFF5E0DC;
     private static final int GUTTER_BG = 0xFF181825, GUTTER_FG = 0xFF6C7086;
     // index = span kind (0 = plain)
     private static final int[] KIND_COLORS = {
@@ -37,6 +40,7 @@ final class EditorView extends View {
     private final float lineH, baseOff, density;
     private float gutterW, offX, offY, maxLineW;
     private int composing;
+    private boolean selecting;
     private final GestureDetector gestures;
     private final OverScroller scroller;
 
@@ -67,6 +71,15 @@ final class EditorView extends View {
                 scroller.fling((int) offX, (int) offY, (int) -vx, (int) -vy, 0, (int) maxX(), 0, (int) maxY());
                 postInvalidateOnAnimation();
                 return true;
+            }
+            @Override public void onLongPress(MotionEvent e) {
+                if (h == 0) return;
+                int[] hit = hit(e.getX(), e.getY());
+                Native.selectWord(h, hit[0], hit[1]);
+                selecting = true;
+                composing = 0;
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                changed();
             }
             @Override public boolean onSingleTapUp(MotionEvent e) {
                 requestFocus();
@@ -115,7 +128,8 @@ final class EditorView extends View {
 
     void doUndo() { if (h != 0) { Native.undo(h); composing = 0; changed(); } }
     void doRedo() { if (h != 0) { Native.redo(h); composing = 0; changed(); } }
-    void doMove(int dir) { if (h != 0) { composing = 0; Native.move(h, dir); changed(); } }
+    void doMove(int dir) { doMove(dir, false); }
+    void doMove(int dir, boolean extend) { if (h != 0) { composing = 0; Native.move(h, dir, extend); changed(); } }
     void doBackspace() { if (h != 0) { Native.backspace(h); changed(); } }
     void doDelete() { if (h != 0) { Native.deleteFwd(h); changed(); } }
 
@@ -168,9 +182,8 @@ final class EditorView extends View {
         clampScroll();
     }
 
-    private void placeCursor(float x, float y) {
-        if (h == 0) return;
-        composing = 0;
+    /** Maps a touch point to {line, column in code points}. */
+    private int[] hit(float x, float y) {
         int n = Native.lineCount(h);
         int line = Math.max(0, Math.min(n - 1, (int) ((y + offY) / lineH)));
         String s = Native.line(h, line);
@@ -184,8 +197,71 @@ final class EditorView extends View {
                 if (tx - w0 > w1 - tx) idx = next;
             }
         }
-        Native.setCursor(h, line, s.codePointCount(0, idx));
+        return new int[]{line, s.codePointCount(0, idx)};
+    }
+
+    private void placeCursor(float x, float y) {
+        if (h == 0) return;
+        composing = 0;
+        int[] p = hit(x, y);
+        Native.setCursor(h, p[0], p[1], false);
         changed();
+    }
+
+    // ---- clipboard / selection / search ----
+
+    boolean hasSelection() {
+        return h != 0 && Native.selection(h).length == 4;
+    }
+
+    String selectedText() {
+        return h == 0 ? "" : Native.selectedText(h);
+    }
+
+    void selectAll() {
+        if (h != 0) { composing = 0; Native.selectAll(h); changed(); }
+    }
+
+    void copy() {
+        String t = selectedText();
+        if (t.isEmpty()) return;
+        ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("ned", t));
+    }
+
+    void cut() {
+        if (!hasSelection()) return;
+        copy();
+        doBackspace();
+    }
+
+    void paste() {
+        ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip() == null || cm.getPrimaryClip().getItemCount() == 0) return;
+        CharSequence t = cm.getPrimaryClip().getItemAt(0).coerceToText(getContext());
+        if (t != null) { composing = 0; typeText(t.toString()); }
+    }
+
+    boolean find(String q, boolean forward, boolean matchCase) {
+        if (h == 0) return false;
+        composing = 0;
+        boolean ok = Native.find(h, q, forward, matchCase);
+        changed();
+        return ok;
+    }
+
+    boolean replaceCurrent(String q, String r, boolean matchCase) {
+        if (h == 0) return false;
+        boolean ok = Native.replaceCurrent(h, q, r, matchCase);
+        changed();
+        return ok;
+    }
+
+    int replaceAll(String q, String r, boolean matchCase) {
+        if (h == 0) return 0;
+        int n = Native.replaceAll(h, q, r, matchCase);
+        changed();
+        return n;
     }
 
     // ---- drawing ----
@@ -247,10 +323,19 @@ final class EditorView extends View {
         float cy = curLine * lineH - offY;
         fill.setColor(CURLINE);
         c.drawRect(gutterW, cy, getWidth(), cy + lineH, fill);
+        int[] sel = Native.selection(h);
         for (int i = first; i <= last; i++) {
             String s = Native.line(h, i);
             if (s == null) s = "";
             float top = i * lineH - offY;
+            if (sel != null && sel.length == 4 && i >= sel[0] && i <= sel[2]) {
+                int ia = i == sel[0] ? cpToIndex(s, 0, sel[1]) : 0;
+                int ib = i == sel[2] ? cpToIndex(s, 0, sel[3]) : s.length();
+                float x0 = left - offX + text.measureText(s, 0, ia);
+                float x1 = left - offX + text.measureText(s, 0, ib) + (i < sel[2] ? dp(6) : 0);
+                fill.setColor(SEL);
+                c.drawRect(x0, top, x1, top + lineH, fill);
+            }
             drawStyledLine(c, s, Native.spans(h, i), left - offX, top + baseOff);
             if (i == curLine) {
                 float cx = left - offX + text.measureText(s, 0, cpToIndex(s, 0, curCol));
@@ -276,7 +361,21 @@ final class EditorView extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
-        return gestures.onTouchEvent(e);
+        gestures.onTouchEvent(e);
+        if (selecting && h != 0) {
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_MOVE) {
+                if (e.getY() < lineH) offY -= dp(10);
+                else if (e.getY() > getHeight() - lineH) offY += dp(10);
+                clampScroll();
+                int[] p = hit(e.getX(), e.getY());
+                Native.setCursor(h, p[0], p[1], true);
+                changed();
+            } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                selecting = false;
+            }
+        }
+        return true;
     }
 
     // ---- keyboards ----
@@ -350,6 +449,13 @@ final class EditorView extends View {
                     if (e.isShiftPressed()) doRedo(); else doUndo();
                     return true;
                 case KeyEvent.KEYCODE_Y: doRedo(); return true;
+                case KeyEvent.KEYCODE_A: selectAll(); return true;
+                case KeyEvent.KEYCODE_C: copy(); return true;
+                case KeyEvent.KEYCODE_X: cut(); return true;
+                case KeyEvent.KEYCODE_V: paste(); return true;
+                case KeyEvent.KEYCODE_F:
+                    if (listener != null) listener.onFindRequested();
+                    return true;
                 case KeyEvent.KEYCODE_S:
                     if (listener != null) listener.onSaveRequested();
                     return true;
@@ -364,12 +470,12 @@ final class EditorView extends View {
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER: composing = 0; typeText("\n"); return true;
             case KeyEvent.KEYCODE_TAB: typeText("    "); return true;
-            case KeyEvent.KEYCODE_DPAD_LEFT: doMove(0); return true;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: doMove(1); return true;
-            case KeyEvent.KEYCODE_DPAD_UP: doMove(2); return true;
-            case KeyEvent.KEYCODE_DPAD_DOWN: doMove(3); return true;
-            case KeyEvent.KEYCODE_MOVE_HOME: doMove(4); return true;
-            case KeyEvent.KEYCODE_MOVE_END: doMove(5); return true;
+            case KeyEvent.KEYCODE_DPAD_LEFT: doMove(0, e.isShiftPressed()); return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: doMove(1, e.isShiftPressed()); return true;
+            case KeyEvent.KEYCODE_DPAD_UP: doMove(2, e.isShiftPressed()); return true;
+            case KeyEvent.KEYCODE_DPAD_DOWN: doMove(3, e.isShiftPressed()); return true;
+            case KeyEvent.KEYCODE_MOVE_HOME: doMove(4, e.isShiftPressed()); return true;
+            case KeyEvent.KEYCODE_MOVE_END: doMove(5, e.isShiftPressed()); return true;
             default: break;
         }
         if (!e.isCtrlPressed() && !e.isAltPressed()) {

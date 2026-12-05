@@ -1,4 +1,4 @@
-//! Editor state: buffer + cursor + undo/redo + cached highlighting.
+//! Editor state: buffer + cursor + selection + undo/redo + search + cached highlighting.
 
 use crate::buffer::{advance, clen, Buffer, Pos};
 use crate::highlight::{highlight, syntax_for_ext, Span, Syntax};
@@ -9,11 +9,14 @@ struct Edit {
     inserted: bool,
     before: Pos,
     after: Pos,
+    /// Undone/redone together with the previous edit (typing over a selection).
+    chain: bool,
 }
 
 pub struct Editor {
     buf: Buffer,
     cur: Pos,
+    anchor: Option<Pos>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     syntax: Option<&'static Syntax>,
@@ -27,11 +30,41 @@ impl Default for Editor {
     }
 }
 
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn fold(c: char, match_case: bool) -> char {
+    if match_case { c } else { c.to_lowercase().next().unwrap_or(c) }
+}
+
+fn chars_of(s: &str, match_case: bool) -> Vec<char> {
+    s.chars().map(|c| fold(c, match_case)).collect()
+}
+
+/// First match starting at or after `start`.
+fn find_in(line: &[char], q: &[char], start: usize) -> Option<usize> {
+    if q.is_empty() || line.len() < q.len() {
+        return None;
+    }
+    (start..=line.len() - q.len()).find(|&i| line[i..i + q.len()] == *q)
+}
+
+/// Last match that ends at or before `end`.
+fn rfind_in(line: &[char], q: &[char], end: usize) -> Option<usize> {
+    let end = end.min(line.len());
+    if q.is_empty() || end < q.len() {
+        return None;
+    }
+    (0..=end - q.len()).rev().find(|&i| line[i..i + q.len()] == *q)
+}
+
 impl Editor {
     pub fn new() -> Self {
         Editor {
             buf: Buffer::new(),
             cur: Pos::default(),
+            anchor: None,
             undo: Vec::new(),
             redo: Vec::new(),
             syntax: None,
@@ -43,6 +76,7 @@ impl Editor {
     pub fn set_text(&mut self, text: &str, ext: &str) {
         self.buf = Buffer::from_text(text);
         self.cur = Pos::default();
+        self.anchor = None;
         self.undo.clear();
         self.redo.clear();
         self.syntax = syntax_for_ext(ext);
@@ -70,9 +104,77 @@ impl Editor {
         self.version
     }
 
-    pub fn set_cursor(&mut self, line: usize, col: usize) {
+    // ---- selection ----
+
+    /// Ordered selection range, if any.
+    pub fn selection(&self) -> Option<(Pos, Pos)> {
+        let a = self.anchor?;
+        if a == self.cur {
+            None
+        } else if a < self.cur {
+            Some((a, self.cur))
+        } else {
+            Some((self.cur, a))
+        }
+    }
+
+    pub fn selected_text(&self) -> String {
+        self.selection().map(|(a, b)| self.buf.slice(a, b)).unwrap_or_default()
+    }
+
+    pub fn select_all(&mut self) {
+        let n = self.buf.line_count();
+        self.anchor = Some(Pos::default());
+        self.cur = Pos { line: n - 1, col: self.buf.line_len(n - 1) };
+    }
+
+    pub fn select_word_at(&mut self, line: usize, col: usize) {
+        let p = self.buf.clamp(Pos { line, col });
+        let ch: Vec<char> = self.buf.line(p.line).chars().collect();
+        let mut s = p.col.min(ch.len());
+        let mut e = s;
+        if s < ch.len() && is_word(ch[s]) || (s > 0 && is_word(ch[s - 1])) {
+            while s > 0 && is_word(ch[s - 1]) {
+                s -= 1;
+            }
+            while e < ch.len() && is_word(ch[e]) {
+                e += 1;
+            }
+        } else if s < ch.len() {
+            e = s + 1; // a single symbol
+        } else if s > 0 {
+            s -= 1; // end of line: pick the last char
+        }
+        self.anchor = Some(Pos { line: p.line, col: s });
+        self.cur = Pos { line: p.line, col: e };
+    }
+
+    /// Deletes the selection (recorded as an edit). Returns true if there was one.
+    fn delete_selection(&mut self) -> bool {
+        let Some((s, e)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        let before = self.cur;
+        let removed = self.buf.delete(s, e);
+        self.cur = s;
+        self.anchor = None;
+        self.record(Edit { pos: s, text: removed, inserted: false, before, after: s, chain: false });
+        true
+    }
+
+    pub fn set_cursor(&mut self, line: usize, col: usize, extend: bool) {
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cur);
+            }
+        } else {
+            self.anchor = None;
+        }
         self.cur = self.buf.clamp(Pos { line, col });
     }
+
+    // ---- editing ----
 
     fn record(&mut self, e: Edit) {
         self.redo.clear();
@@ -81,6 +183,7 @@ impl Editor {
             // typing: merge contiguous single-line inserts
             if last.inserted
                 && e.inserted
+                && !e.chain
                 && last.after == e.pos
                 && !last.text.contains('\n')
                 && !e.text.contains('\n')
@@ -112,7 +215,7 @@ impl Editor {
         }
     }
 
-    pub fn insert(&mut self, text: &str) {
+    fn insert_inner(&mut self, text: &str, chain: bool) {
         let t = text.replace("\r\n", "\n").replace('\r', "\n");
         if t.is_empty() {
             return;
@@ -120,11 +223,18 @@ impl Editor {
         let before = self.cur;
         let end = self.buf.insert(before, &t);
         self.cur = end;
-        self.record(Edit { pos: before, text: t, inserted: true, before, after: end });
+        self.record(Edit { pos: before, text: t, inserted: true, before, after: end, chain });
+    }
+
+    /// Insert at the cursor, replacing the selection if there is one.
+    pub fn insert(&mut self, text: &str) {
+        let had = self.delete_selection();
+        self.insert_inner(text, had);
     }
 
     /// Newline with auto-indent (keeps indentation, adds a level after `{`, `[`, `(` or `:` in Python).
     pub fn newline(&mut self) {
+        let had = self.delete_selection();
         let line = self.buf.line(self.cur.line);
         let head: String = line.chars().take(self.cur.col).collect();
         let mut indent: String = head.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
@@ -133,11 +243,11 @@ impl Editor {
         if trimmed.ends_with('{') || trimmed.ends_with('[') || trimmed.ends_with('(') || (py && trimmed.ends_with(':')) {
             indent.push_str("    ");
         }
-        self.insert(&format!("\n{}", indent));
+        self.insert_inner(&format!("\n{}", indent), had);
     }
 
     pub fn backspace(&mut self) {
-        if self.cur == Pos::default() {
+        if self.delete_selection() || self.cur == Pos::default() {
             return;
         }
         let start = if self.cur.col > 0 {
@@ -148,10 +258,13 @@ impl Editor {
         let before = self.cur;
         let removed = self.buf.delete(start, before);
         self.cur = start;
-        self.record(Edit { pos: start, text: removed, inserted: false, before, after: start });
+        self.record(Edit { pos: start, text: removed, inserted: false, before, after: start, chain: false });
     }
 
     pub fn delete_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         let c = self.cur;
         let end = if c.col < self.buf.line_len(c.line) {
             Pos { line: c.line, col: c.col + 1 }
@@ -161,14 +274,14 @@ impl Editor {
             return;
         };
         let removed = self.buf.delete(c, end);
-        self.record(Edit { pos: c, text: removed, inserted: false, before: c, after: c });
+        self.record(Edit { pos: c, text: removed, inserted: false, before: c, after: c, chain: false });
     }
 
     /// 0 left, 1 right, 2 up, 3 down, 4 home, 5 end, 6 doc start, 7 doc end.
-    pub fn move_cursor(&mut self, dir: i32) {
+    pub fn move_cursor(&mut self, dir: i32, extend: bool) {
         let c = self.cur;
         let n = self.buf.line_count();
-        self.cur = match dir {
+        let next = match dir {
             0 if c.col > 0 => Pos { line: c.line, col: c.col - 1 },
             0 if c.line > 0 => Pos { line: c.line - 1, col: self.buf.line_len(c.line - 1) },
             1 if c.col < self.buf.line_len(c.line) => Pos { line: c.line, col: c.col + 1 },
@@ -181,32 +294,138 @@ impl Editor {
             7 => Pos { line: n - 1, col: self.buf.line_len(n - 1) },
             _ => c,
         };
+        self.set_cursor(next.line, next.col, extend);
+    }
+
+    fn apply(&mut self, e: &Edit, forward: bool) {
+        if e.inserted == forward {
+            self.buf.insert(e.pos, &e.text);
+        } else {
+            self.buf.delete(e.pos, advance(e.pos, &e.text));
+        }
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(e) = self.undo.pop() else { return false };
-        if e.inserted {
-            self.buf.delete(e.pos, advance(e.pos, &e.text));
-        } else {
-            self.buf.insert(e.pos, &e.text);
+        let Some(mut e) = self.undo.pop() else { return false };
+        self.anchor = None;
+        loop {
+            self.apply(&e, false);
+            self.cur = self.buf.clamp(e.before);
+            let chain = e.chain;
+            self.redo.push(e);
+            if !chain {
+                break;
+            }
+            match self.undo.pop() {
+                Some(p) => e = p,
+                None => break,
+            }
         }
-        self.cur = self.buf.clamp(e.before);
-        self.redo.push(e);
         self.touch();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(e) = self.redo.pop() else { return false };
-        if e.inserted {
-            self.buf.insert(e.pos, &e.text);
-        } else {
-            self.buf.delete(e.pos, advance(e.pos, &e.text));
+        let Some(mut e) = self.redo.pop() else { return false };
+        self.anchor = None;
+        loop {
+            self.apply(&e, true);
+            self.cur = self.buf.clamp(e.after);
+            self.undo.push(e);
+            if !self.redo.last().map(|n| n.chain).unwrap_or(false) {
+                break;
+            }
+            match self.redo.pop() {
+                Some(n) => e = n,
+                None => break,
+            }
         }
-        self.cur = self.buf.clamp(e.after);
-        self.undo.push(e);
         self.touch();
         true
+    }
+
+    // ---- search ----
+
+    /// Select the next/previous match of `q` relative to the selection/cursor, wrapping around.
+    pub fn find_next(&mut self, q: &str, forward: bool, match_case: bool) -> bool {
+        if q.is_empty() || q.contains('\n') {
+            return false;
+        }
+        let qc = chars_of(q, match_case);
+        let n = self.buf.line_count();
+        let (from_start, from_end) = match self.selection() {
+            Some((s, e)) => (s, e),
+            None => (self.cur, self.cur),
+        };
+        for k in 0..=n {
+            let (li, hit) = if forward {
+                let li = (from_end.line + k) % n;
+                let line = chars_of(self.buf.line(li), match_case);
+                let start = if k == 0 { from_end.col } else { 0 };
+                (li, find_in(&line, &qc, start))
+            } else {
+                let li = (from_start.line + n - (k % n)) % n;
+                let line = chars_of(self.buf.line(li), match_case);
+                let end = if k == 0 { from_start.col } else { line.len() };
+                (li, rfind_in(&line, &qc, end))
+            };
+            if let Some(col) = hit {
+                self.anchor = Some(Pos { line: li, col });
+                self.cur = Pos { line: li, col: col + qc.len() };
+                return true;
+            }
+        }
+        false
+    }
+
+    /// If the selection is a match of `q`, replace it with `r`, then select the next match.
+    pub fn replace_current(&mut self, q: &str, r: &str, match_case: bool) -> bool {
+        let sel = self.selected_text();
+        let same = !q.is_empty() && chars_of(&sel, match_case) == chars_of(q, match_case);
+        if !same {
+            self.find_next(q, true, match_case);
+            return false;
+        }
+        self.insert(r);
+        self.find_next(q, true, match_case);
+        true
+    }
+
+    /// Replace every match; one undo step. Returns the number of replacements.
+    pub fn replace_all(&mut self, q: &str, r: &str, match_case: bool) -> usize {
+        if q.is_empty() || q.contains('\n') {
+            return 0;
+        }
+        let qc = chars_of(q, match_case);
+        let mut count = 0;
+        let mut out: Vec<String> = Vec::with_capacity(self.buf.line_count());
+        for l in self.buf.lines() {
+            let orig: Vec<char> = l.chars().collect();
+            let folded = chars_of(l, match_case);
+            let mut res = String::new();
+            let mut i = 0;
+            while i < orig.len() {
+                if let Some(j) = find_in(&folded, &qc, i) {
+                    res.extend(&orig[i..j]);
+                    res.push_str(r);
+                    i = j + qc.len();
+                    count += 1;
+                } else {
+                    res.extend(&orig[i..]);
+                    break;
+                }
+            }
+            out.push(res);
+        }
+        if count == 0 {
+            return 0;
+        }
+        let keep = self.cur;
+        self.select_all();
+        self.insert(&out.join("\n"));
+        self.anchor = None;
+        self.cur = self.buf.clamp(keep);
+        count
     }
 
     /// Flattened (start, end, kind) triples for one line.
@@ -227,6 +446,16 @@ impl Editor {
 mod tests {
     use super::*;
 
+    fn p(line: usize, col: usize) -> Pos {
+        Pos { line, col }
+    }
+
+    fn ed(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.set_text(text, "");
+        e
+    }
+
     #[test]
     fn typing_coalesces_and_undoes() {
         let mut e = Editor::new();
@@ -238,41 +467,38 @@ mod tests {
         assert_eq!(e.text(), "");
         assert!(e.redo());
         assert_eq!(e.text(), "hello");
-        assert_eq!(e.cursor(), Pos { line: 0, col: 5 });
+        assert_eq!(e.cursor(), p(0, 5));
     }
 
     #[test]
     fn backspace_across_lines_and_undo() {
-        let mut e = Editor::new();
-        e.set_text("ab\ncd", "");
-        e.set_cursor(1, 0);
+        let mut e = ed("ab\ncd");
+        e.set_cursor(1, 0, false);
         e.backspace();
         assert_eq!(e.text(), "abcd");
-        assert_eq!(e.cursor(), Pos { line: 0, col: 2 });
+        assert_eq!(e.cursor(), p(0, 2));
         e.undo();
         assert_eq!(e.text(), "ab\ncd");
-        assert_eq!(e.cursor(), Pos { line: 1, col: 0 });
+        assert_eq!(e.cursor(), p(1, 0));
     }
 
     #[test]
     fn backspace_run_is_one_undo_step() {
-        let mut e = Editor::new();
-        e.set_text("abcdef", "");
-        e.set_cursor(0, 6);
+        let mut e = ed("abcdef");
+        e.set_cursor(0, 6, false);
         for _ in 0..3 {
             e.backspace();
         }
         assert_eq!(e.text(), "abc");
         e.undo();
         assert_eq!(e.text(), "abcdef");
-        assert_eq!(e.cursor(), Pos { line: 0, col: 6 });
+        assert_eq!(e.cursor(), p(0, 6));
     }
 
     #[test]
     fn delete_forward_joins_lines() {
-        let mut e = Editor::new();
-        e.set_text("a\nb", "");
-        e.set_cursor(0, 1);
+        let mut e = ed("a\nb");
+        e.set_cursor(0, 1, false);
         e.delete_forward();
         assert_eq!(e.text(), "ab");
         e.undo();
@@ -283,20 +509,96 @@ mod tests {
     fn auto_indent() {
         let mut e = Editor::new();
         e.set_text("  fn x() {", "rs");
-        e.set_cursor(0, 10);
+        e.set_cursor(0, 10, false);
         e.newline();
         assert_eq!(e.text(), "  fn x() {\n      ");
-        assert_eq!(e.cursor(), Pos { line: 1, col: 6 });
+        assert_eq!(e.cursor(), p(1, 6));
     }
 
     #[test]
     fn movement_wraps_lines() {
-        let mut e = Editor::new();
-        e.set_text("ab\ncd", "");
-        e.set_cursor(0, 2);
-        e.move_cursor(1);
-        assert_eq!(e.cursor(), Pos { line: 1, col: 0 });
-        e.move_cursor(0);
-        assert_eq!(e.cursor(), Pos { line: 0, col: 2 });
+        let mut e = ed("ab\ncd");
+        e.set_cursor(0, 2, false);
+        e.move_cursor(1, false);
+        assert_eq!(e.cursor(), p(1, 0));
+        e.move_cursor(0, false);
+        assert_eq!(e.cursor(), p(0, 2));
+    }
+
+    #[test]
+    fn shift_move_extends_selection() {
+        let mut e = ed("hello world");
+        e.set_cursor(0, 0, false);
+        for _ in 0..5 {
+            e.move_cursor(1, true);
+        }
+        assert_eq!(e.selected_text(), "hello");
+        e.move_cursor(1, false);
+        assert!(e.selection().is_none());
+    }
+
+    #[test]
+    fn typing_over_selection_is_one_undo_step() {
+        let mut e = ed("hello world");
+        e.select_word_at(0, 7);
+        assert_eq!(e.selected_text(), "world");
+        e.insert("X");
+        assert_eq!(e.text(), "hello X");
+        e.undo();
+        assert_eq!(e.text(), "hello world");
+        e.redo();
+        assert_eq!(e.text(), "hello X");
+        e.undo();
+        e.undo();
+        assert_eq!(e.text(), "hello world");
+    }
+
+    #[test]
+    fn backspace_deletes_selection_and_multiline_select_all() {
+        let mut e = ed("a\nb\nc");
+        e.select_all();
+        assert_eq!(e.selected_text(), "a\nb\nc");
+        e.backspace();
+        assert_eq!(e.text(), "");
+        e.undo();
+        assert_eq!(e.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn find_forward_backward_wrap() {
+        let mut e = ed("foo bar\nBAR foo\nbar");
+        assert!(e.find_next("bar", true, false));
+        assert_eq!(e.selection(), Some((p(0, 4), p(0, 7))));
+        assert!(e.find_next("bar", true, false));
+        assert_eq!(e.selection(), Some((p(1, 0), p(1, 3))));
+        assert!(e.find_next("bar", true, false));
+        assert_eq!(e.selection(), Some((p(2, 0), p(2, 3))));
+        assert!(e.find_next("bar", true, false)); // wraps
+        assert_eq!(e.selection(), Some((p(0, 4), p(0, 7))));
+        assert!(e.find_next("bar", false, false)); // backwards wraps to the last
+        assert_eq!(e.selection(), Some((p(2, 0), p(2, 3))));
+        assert!(e.find_next("bar", false, false));
+        assert_eq!(e.selection(), Some((p(1, 0), p(1, 3))));
+        assert!(!e.find_next("zzz", true, false));
+    }
+
+    #[test]
+    fn match_case_respected() {
+        let mut e = ed("foo FOO");
+        assert!(e.find_next("FOO", true, true));
+        assert_eq!(e.selection(), Some((p(0, 4), p(0, 7))));
+        assert!(!ed("foo").find_next("FOO", true, true));
+    }
+
+    #[test]
+    fn replace_current_and_all() {
+        let mut e = ed("a b a b a");
+        assert!(!e.replace_current("a", "X", true)); // selects first match, no replacement yet
+        assert!(e.replace_current("a", "X", true));
+        assert_eq!(e.text(), "X b a b a");
+        assert_eq!(e.replace_all("a", "yy", true), 2);
+        assert_eq!(e.text(), "X b yy b yy");
+        e.undo();
+        assert_eq!(e.text(), "X b a b a");
     }
 }

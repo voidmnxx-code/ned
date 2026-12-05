@@ -93,29 +93,46 @@ impl Buffer {
         Pos { line: pos.line + added, col: end_col }
     }
 
-    /// Delete the range [a, b) (order-insensitive); returns the removed text.
-    pub fn delete(&mut self, a: Pos, b: Pos) -> String {
-        let (a, b) = {
-            let (a, b) = (self.clamp(a), self.clamp(b));
-            if a <= b { (a, b) } else { (b, a) }
-        };
+    fn ordered(&self, a: Pos, b: Pos) -> (Pos, Pos) {
+        let (a, b) = (self.clamp(a), self.clamp(b));
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
+    /// Text in the range [a, b) (order-insensitive).
+    pub fn slice(&self, a: Pos, b: Pos) -> String {
+        let (a, b) = self.ordered(a, b);
         if a == b {
             return String::new();
         }
         if a.line == b.line {
+            let s = &self.lines[a.line];
+            return s[byte_at(s, a.col)..byte_at(s, b.col)].to_string();
+        }
+        let mut out = self.lines[a.line][byte_at(&self.lines[a.line], a.col)..].to_string();
+        for l in a.line + 1..b.line {
+            out.push('\n');
+            out.push_str(&self.lines[l]);
+        }
+        out.push('\n');
+        out.push_str(&self.lines[b.line][..byte_at(&self.lines[b.line], b.col)]);
+        out
+    }
+
+    /// Delete the range [a, b) (order-insensitive); returns the removed text.
+    pub fn delete(&mut self, a: Pos, b: Pos) -> String {
+        let (a, b) = self.ordered(a, b);
+        let removed = self.slice(a, b);
+        if a == b {
+            return removed;
+        }
+        if a.line == b.line {
             let s = &mut self.lines[a.line];
             let (ba, bb) = (byte_at(s, a.col), byte_at(s, b.col));
-            return s.drain(ba..bb).collect();
+            s.drain(ba..bb);
+            return removed;
         }
         let ba = byte_at(&self.lines[a.line], a.col);
         let bb = byte_at(&self.lines[b.line], b.col);
-        let mut removed = self.lines[a.line][ba..].to_string();
-        for l in a.line + 1..b.line {
-            removed.push('\n');
-            removed.push_str(&self.lines[l]);
-        }
-        removed.push('\n');
-        removed.push_str(&self.lines[b.line][..bb]);
         let tail = self.lines[b.line][bb..].to_string();
         self.lines[a.line].truncate(ba);
         self.lines[a.line].push_str(&tail);
@@ -152,6 +169,14 @@ mod tests {
         let end = b.insert(p(0, 2), &removed);
         assert_eq!(end, p(2, 2));
         assert_eq!(b.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn slice_matches_delete() {
+        let mut b = Buffer::from_text("one\ntwo\nthree");
+        assert_eq!(b.slice(p(2, 2), p(0, 2)), "e\ntwo\nth");
+        assert_eq!(b.slice(p(1, 1), p(1, 2)), "w");
+        assert_eq!(b.delete(p(0, 2), p(2, 2)), "e\ntwo\nth");
     }
 
     #[test]

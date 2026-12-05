@@ -92,16 +92,16 @@ pub extern "system" fn Java_dev_ned_app_Native_deleteFwd(_e: JNIEnv, _c: JClass,
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_ned_app_Native_move(_e: JNIEnv, _c: JClass, h: jlong, dir: jint) {
+pub extern "system" fn Java_dev_ned_app_Native_move(_e: JNIEnv, _c: JClass, h: jlong, dir: jint, extend: jboolean) {
     if let Some(e) = ed(h) {
-        e.move_cursor(dir);
+        e.move_cursor(dir, extend != 0);
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_ned_app_Native_setCursor(_e: JNIEnv, _c: JClass, h: jlong, line: jint, col: jint) {
+pub extern "system" fn Java_dev_ned_app_Native_setCursor(_e: JNIEnv, _c: JClass, h: jlong, line: jint, col: jint, extend: jboolean) {
     if let Some(e) = ed(h) {
-        e.set_cursor(line.max(0) as usize, col.max(0) as usize);
+        e.set_cursor(line.max(0) as usize, col.max(0) as usize, extend != 0);
     }
 }
 
@@ -140,4 +140,58 @@ pub extern "system" fn Java_dev_ned_app_Native_spans(env: JNIEnv, _c: JClass, h:
 #[no_mangle]
 pub extern "system" fn Java_dev_ned_app_Native_version(_e: JNIEnv, _c: JClass, h: jlong) -> jint {
     ed(h).map(|e| e.version()).unwrap_or(0)
+}
+
+/// Returns {startLine, startCol, endLine, endCol} or an empty array when nothing is selected.
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_selection(env: JNIEnv, _c: JClass, h: jlong) -> jintArray {
+    let v: Vec<i32> = ed(h)
+        .and_then(|e| e.selection())
+        .map(|(a, b)| vec![a.line as i32, a.col as i32, b.line as i32, b.col as i32])
+        .unwrap_or_default();
+    match env.new_int_array(v.len() as jint) {
+        Ok(arr) => {
+            let _ = env.set_int_array_region(&arr, 0, &v);
+            arr.into_raw()
+        }
+        Err(_) => null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_selectedText(mut env: JNIEnv, _c: JClass, h: jlong) -> jstring {
+    let s = ed(h).map(|e| e.selected_text()).unwrap_or_default();
+    to_jstring(&mut env, &s)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_selectAll(_e: JNIEnv, _c: JClass, h: jlong) {
+    if let Some(e) = ed(h) {
+        e.select_all();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_selectWord(_e: JNIEnv, _c: JClass, h: jlong, line: jint, col: jint) {
+    if let Some(e) = ed(h) {
+        e.select_word_at(line.max(0) as usize, col.max(0) as usize);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_find(mut env: JNIEnv, _c: JClass, h: jlong, q: JString, forward: jboolean, match_case: jboolean) -> jboolean {
+    let Some(q) = read(&mut env, &q) else { return 0 };
+    ed(h).map(|e| e.find_next(&q, forward != 0, match_case != 0)).unwrap_or(false) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_replaceCurrent(mut env: JNIEnv, _c: JClass, h: jlong, q: JString, r: JString, match_case: jboolean) -> jboolean {
+    let (Some(q), Some(r)) = (read(&mut env, &q), read(&mut env, &r)) else { return 0 };
+    ed(h).map(|e| e.replace_current(&q, &r, match_case != 0)).unwrap_or(false) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_replaceAll(mut env: JNIEnv, _c: JClass, h: jlong, q: JString, r: JString, match_case: jboolean) -> jint {
+    let (Some(q), Some(r)) = (read(&mut env, &q), read(&mut env, &r)) else { return 0 };
+    ed(h).map(|e| e.replace_all(&q, &r, match_case != 0)).unwrap_or(0) as jint
 }
