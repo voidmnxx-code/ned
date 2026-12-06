@@ -3,4 +3,5 @@
 pub mod buffer;
 pub mod editor;
 pub mod highlight;
+pub mod untar;
 mod jni_api;

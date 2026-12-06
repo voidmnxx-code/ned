@@ -195,3 +195,23 @@ pub extern "system" fn Java_dev_ned_app_Native_replaceAll(mut env: JNIEnv, _c: J
     let (Some(q), Some(r)) = (read(&mut env, &q), read(&mut env, &r)) else { return 0 };
     ed(h).map(|e| e.replace_all(&q, &r, match_case != 0)).unwrap_or(0) as jint
 }
+
+/// Extract a .tar.gz into `dest`. Returns "OK entries=N skipped=M errors=K" (+ first errors) or "ERR ...".
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_untar(mut env: JNIEnv, _c: JClass, archive: JString, dest: JString) -> jstring {
+    let (Some(a), Some(d)) = (read(&mut env, &archive), read(&mut env, &dest)) else {
+        return to_jstring(&mut env, "ERR bad arguments");
+    };
+    let msg = match crate::untar::untar_gz(std::path::Path::new(&a), std::path::Path::new(&d)) {
+        Ok(r) => {
+            let mut s = format!("OK entries={} skipped={} errors={}", r.entries, r.skipped, r.errors.len());
+            for e in r.errors.iter().take(5) {
+                s.push('\n');
+                s.push_str(e);
+            }
+            s
+        }
+        Err(e) => format!("ERR {}", e),
+    };
+    to_jstring(&mut env, &msg)
+}

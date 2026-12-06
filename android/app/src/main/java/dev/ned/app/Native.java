@@ -36,4 +36,6 @@ final class Native {
     static native boolean find(long h, String q, boolean forward, boolean matchCase);
     static native boolean replaceCurrent(long h, String q, String r, boolean matchCase);
     static native int replaceAll(long h, String q, String r, boolean matchCase);
+    /** Extracts a .tar.gz; returns "OK entries=N ..." or "ERR ...". Blocking: call off the UI thread. */
+    static native String untar(String archive, String dest);
 }

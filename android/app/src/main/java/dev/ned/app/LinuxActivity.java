@@ -1,0 +1,357 @@
+package dev.ned.app;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.os.Build;
+import android.os.Bundle;
+import android.system.Os;
+import android.system.OsConstants;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Feasibility screen for the Linux environment: downloads Alpine's mini root filesystem,
+ * unpacks it and runs a few commands inside it through proot (shipped as libproot.so).
+ */
+public final class LinuxActivity extends Activity {
+    private static final String ALPINE_INDEX = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/";
+    private static final String PATH_ENV = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    private TextView logView;
+    private ScrollView scroll;
+    private Button installBtn, runBtn, deleteBtn;
+    private volatile boolean busy;
+
+    private File base() { return new File(getFilesDir(), "linux/alpine"); }
+    private File rootfs() { return new File(base(), "rootfs"); }
+    private File tmpDir() { return new File(getFilesDir(), "tmp"); }
+    private File proot() { return new File(getApplicationInfo().nativeLibraryDir, "libproot.so"); }
+    private boolean installed() { return new File(base(), ".installed").exists(); }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().setStatusBarColor(0xFF181825);
+        getWindow().setNavigationBarColor(0xFF181825);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF1E1E2E);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        bar.setBackgroundColor(0xFF181825);
+        installBtn = button(bar, "Install Alpine", v -> start(this::install));
+        runBtn = button(bar, "Run test", v -> start(this::runTest));
+        deleteBtn = button(bar, "Delete", v -> confirmDelete());
+        root.addView(bar);
+
+        logView = new TextView(this);
+        logView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        logView.setTextSize(12);
+        logView.setTextColor(0xFFCDD6F4);
+        logView.setTextIsSelectable(true);
+        logView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        scroll = new ScrollView(this);
+        scroll.addView(logView);
+        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+
+        log("Device: " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE
+                + " (API " + Build.VERSION.SDK_INT + "), ABI " + Build.SUPPORTED_ABIS[0]);
+        log("targetSdk " + getApplicationInfo().targetSdkVersion);
+        File p = proot();
+        log("proot: " + p + (p.exists() ? " (" + p.length() + " bytes, exec=" + p.canExecute() + ")" : " MISSING"));
+        if (!"arm64-v8a".equals(Build.SUPPORTED_ABIS[0])) log("WARNING: this device is not arm64; proot cannot run here.");
+        log(installed() ? "Alpine is installed. Press 'Run test'." : "Press 'Install Alpine' (about 3 MB download).");
+    }
+
+    // ---- small UI helpers ----
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private Button button(LinearLayout row, String label, View.OnClickListener l) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setTextColor(0xFFCDD6F4);
+        btn.setBackgroundColor(0xFF313244);
+        btn.setGravity(Gravity.CENTER);
+        btn.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        row.addView(btn, lp);
+        return btn;
+    }
+
+    private void log(String s) {
+        runOnUiThread(() -> {
+            logView.append(s + "\n");
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        });
+    }
+
+    private void setBusy(boolean v) {
+        busy = v;
+        runOnUiThread(() -> {
+            installBtn.setEnabled(!v);
+            runBtn.setEnabled(!v);
+            deleteBtn.setEnabled(!v);
+        });
+    }
+
+    private void start(Runnable task) {
+        if (busy) return;
+        setBusy(true);
+        new Thread(() -> {
+            try {
+                task.run();
+            } catch (Throwable t) {
+                log("ERROR: " + t);
+            } finally {
+                setBusy(false);
+            }
+        }).start();
+    }
+
+    // ---- install ----
+
+    private void install() {
+        try {
+            log("\n== Install ==");
+            String yaml = new String(fetch(ALPINE_INDEX + "latest-releases.yaml"), StandardCharsets.UTF_8);
+            String[] rel = parseMinirootfs(yaml);
+            if (rel == null) {
+                log("Could not find alpine-minirootfs in the release index.");
+                return;
+            }
+            log("Latest: " + rel[0]);
+            base().mkdirs();
+            File archive = new File(base(), rel[0]);
+            download(ALPINE_INDEX + rel[0], archive, rel[1]);
+            log("Checksum OK. Unpacking...");
+            deleteRecursive(rootfs());
+            String r = Native.untar(archive.getAbsolutePath(), rootfs().getAbsolutePath());
+            log(r);
+            if (!r.startsWith("OK")) return;
+            archive.delete();
+            new File(rootfs(), "root").mkdirs();
+            new File(rootfs(), "tmp").mkdirs();
+            writeText(new File(rootfs(), "etc/resolv.conf"), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
+            tmpDir().mkdirs();
+            new File(base(), ".installed").createNewFile();
+            log("Installed. Press 'Run test'.");
+        } catch (Exception e) {
+            log("Install failed: " + e);
+        }
+    }
+
+    /** Picks the alpine-minirootfs block out of latest-releases.yaml: {file, sha256}. */
+    static String[] parseMinirootfs(String yaml) {
+        String file = null, sha = null, flavor = null;
+        for (String raw : yaml.split("\n")) {
+            String line = raw.trim();
+            if (line.startsWith("#")) continue;
+            if (line.startsWith("-")) {
+                if ("alpine-minirootfs".equals(flavor) && file != null && sha != null) return new String[]{file, sha};
+                file = null;
+                sha = null;
+                flavor = null;
+                line = line.substring(1).trim();
+            }
+            int c = line.indexOf(':');
+            if (c < 0) continue;
+            String k = line.substring(0, c).trim();
+            String v = line.substring(c + 1).trim();
+            if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) v = v.substring(1, v.length() - 1);
+            if (k.equals("flavor")) flavor = v;
+            else if (k.equals("file")) file = v;
+            else if (k.equals("sha256")) sha = v;
+        }
+        return ("alpine-minirootfs".equals(flavor) && file != null && sha != null) ? new String[]{file, sha} : null;
+    }
+
+    private byte[] fetch(String url) throws IOException {
+        HttpURLConnection c = open(url);
+        try (InputStream in = c.getInputStream()) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
+
+    private HttpURLConnection open(String url) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode() + " for " + url);
+        return c;
+    }
+
+    private void download(String url, File out, String expectedSha256) throws Exception {
+        log("Downloading " + url);
+        HttpURLConnection c = open(url);
+        long total = c.getContentLengthLong();
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        long done = 0, lastLog = 0;
+        try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(out)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                os.write(buf, 0, n);
+                md.update(buf, 0, n);
+                done += n;
+                if (done - lastLog >= 1024 * 1024) {
+                    lastLog = done;
+                    log("  " + (done / 1024) + " / " + (total > 0 ? total / 1024 : "?") + " KB");
+                }
+            }
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte x : md.digest()) hex.append(String.format("%02x", x));
+        if (!hex.toString().equalsIgnoreCase(expectedSha256)) {
+            out.delete();
+            throw new IOException("checksum mismatch: " + hex);
+        }
+    }
+
+    private void writeText(File f, String s) throws IOException {
+        f.getParentFile().mkdirs();
+        try (FileOutputStream o = new FileOutputStream(f)) {
+            o.write(s.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    // ---- run ----
+
+    private List<String> prootCommand(String script) {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(proot().getAbsolutePath());
+        cmd.add("--kill-on-exit");
+        cmd.add("--link2symlink");
+        cmd.add("-0");
+        cmd.add("-r");
+        cmd.add(rootfs().getAbsolutePath());
+        cmd.add("-b");
+        cmd.add("/dev");
+        cmd.add("-b");
+        cmd.add("/proc");
+        cmd.add("-w");
+        cmd.add("/root");
+        cmd.add("/usr/bin/env");
+        cmd.add("-i");
+        cmd.add("HOME=/root");
+        cmd.add("PATH=" + PATH_ENV);
+        cmd.add("TERM=xterm-256color");
+        cmd.add("LANG=C.UTF-8");
+        cmd.add("/bin/sh");
+        cmd.add("-c");
+        cmd.add(script);
+        return cmd;
+    }
+
+    private int exec(List<String> cmd, boolean noSeccomp) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Map<String, String> env = pb.environment();
+        env.put("PROOT_TMP_DIR", tmpDir().getAbsolutePath());
+        if (noSeccomp) env.put("PROOT_NO_SECCOMP", "1");
+        final Process p = pb.start();
+        Thread watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(90_000);
+                p.destroy();
+                log("(timed out after 90 s, process killed)");
+            } catch (InterruptedException ignored) {
+                // finished in time
+            }
+        });
+        watchdog.start();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) log("  " + line);
+        }
+        int code = p.waitFor();
+        watchdog.interrupt();
+        return code;
+    }
+
+    private void runTest() {
+        log("\n== Run test ==");
+        if (!installed()) {
+            log("Install Alpine first.");
+            return;
+        }
+        tmpDir().mkdirs();
+        String script = "uname -a; echo; head -3 /etc/os-release; echo; id; echo; apk --version; "
+                + "echo hello-from-alpine > /tmp/t && cat /tmp/t; ls /";
+        try {
+            int code = exec(prootCommand(script), false);
+            log("exit code " + code);
+            if (code != 0) {
+                log("\nRetrying without seccomp acceleration (PROOT_NO_SECCOMP=1)...");
+                code = exec(prootCommand(script), true);
+                log("exit code " + code);
+                if (code == 0) log("Works only without seccomp: slower, but usable.");
+            } else {
+                log("SUCCESS: Linux userland runs inside the app.");
+            }
+        } catch (Exception e) {
+            log("Run failed: " + e);
+        }
+    }
+
+    // ---- delete ----
+
+    private void confirmDelete() {
+        new AlertDialog.Builder(this)
+                .setMessage("Delete the installed Alpine system and all its files?")
+                .setPositiveButton("Delete", (d, w) -> start(() -> {
+                    deleteRecursive(base());
+                    log("Deleted.");
+                }))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Recursive delete that never follows symlinks. */
+    private static void deleteRecursive(File f) {
+        try {
+            if (OsConstants.S_ISLNK(Os.lstat(f.getPath()).st_mode)) {
+                f.delete();
+                return;
+            }
+        } catch (Exception e) {
+            return; // does not exist
+        }
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            f.setWritable(true, true);
+            f.setExecutable(true, true);
+            for (File k : kids) deleteRecursive(k);
+        }
+        f.delete();
+    }
+}
