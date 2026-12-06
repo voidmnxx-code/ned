@@ -40,7 +40,7 @@ public final class LinuxActivity extends Activity {
 
     private TextView logView;
     private ScrollView scroll;
-    private Button installBtn, runBtn, diagBtn, deleteBtn;
+    private Button installBtn, runBtn, diagBtn, linksBtn, deleteBtn;
     private volatile boolean busy;
 
     private File base() { return Linux.base(this); }
@@ -63,6 +63,13 @@ public final class LinuxActivity extends Activity {
         installBtn = button(bar, "Install Alpine", v -> chooseVersion());
         runBtn = button(bar, "Run test", v -> start(this::runTest));
         diagBtn = button(bar, "Diagnose", v -> start(this::diagnose));
+        linksBtn = button(bar, "", v -> {
+            Linux.setLink2symlink(this, !Linux.link2symlink(this));
+            updateLinksLabel();
+            log("\nHard links: " + (Linux.link2symlink(this) ? "emulated by proot" : "native")
+                    + ". Applies to new terminal tabs and commands.");
+        });
+        updateLinksLabel();
         button(bar, "Terminal", v -> startActivity(new android.content.Intent(this, TerminalActivity.class)));
         deleteBtn = button(bar, "Delete", v -> confirmDelete());
         HorizontalScrollView barScroll = new HorizontalScrollView(this);
@@ -124,6 +131,7 @@ public final class LinuxActivity extends Activity {
             installBtn.setEnabled(!v);
             runBtn.setEnabled(!v);
             diagBtn.setEnabled(!v);
+            linksBtn.setEnabled(!v);
             deleteBtn.setEnabled(!v);
         });
     }
@@ -143,6 +151,10 @@ public final class LinuxActivity extends Activity {
     }
 
     // ---- install ----
+
+    private void updateLinksLabel() {
+        linksBtn.setText(Linux.link2symlink(this) ? "Links: emulated" : "Links: native");
+    }
 
     private void chooseVersion() {
         new AlertDialog.Builder(this)
@@ -324,7 +336,7 @@ public final class LinuxActivity extends Activity {
 
     /** Checks the pieces apk needs one by one, to see which syscall or network step is refused. */
     private void diagnose() {
-        log("\n== Diagnose ==");
+        log("\n== Diagnose == (hard links: " + (Linux.link2symlink(this) ? "emulated" : "native") + ")");
         if (!installed()) {
             log("Install Alpine first.");
             return;
@@ -338,6 +350,8 @@ public final class LinuxActivity extends Activity {
                 + "(chmod 755 c && echo chmod-ok) || echo chmod-FAILED; "
                 + "(chown 0:0 c && echo chown-ok) || echo chown-FAILED; "
                 + "(touch -d @0 c && echo utimes-ok) || echo utimes-FAILED; "
+                + "(echo y > h1 && ln h1 h2 && mv h2 h3 && echo hardlink-rename-ok) || echo hardlink-rename-FAILED; "
+                + "(ln h1 h4 && mv h1 h5 && cat h4 >/dev/null && echo rename-of-linked-ok) || echo rename-of-linked-FAILED; "
                 + "(ln -s c s && echo symlink-ok) || echo symlink-FAILED; "
                 + "(mkfifo f && echo fifo-ok) || echo fifo-FAILED; "
                 + "cd /; rm -rf /tmp/d; "

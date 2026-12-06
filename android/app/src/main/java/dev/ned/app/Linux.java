@@ -34,6 +34,15 @@ final class Linux {
         return c.getSharedPreferences("linux", Context.MODE_PRIVATE).getBoolean("noSeccomp", false);
     }
 
+    /** proot emulates hard links with symlinks (needed where the filesystem refuses real links). */
+    static boolean link2symlink(Context c) {
+        return c.getSharedPreferences("linux", Context.MODE_PRIVATE).getBoolean("l2s", true);
+    }
+
+    static void setLink2symlink(Context c, boolean v) {
+        c.getSharedPreferences("linux", Context.MODE_PRIVATE).edit().putBoolean("l2s", v).apply();
+    }
+
     static void setNoSeccomp(Context c, boolean v) {
         c.getSharedPreferences("linux", Context.MODE_PRIVATE).edit().putBoolean("noSeccomp", v).apply();
     }
@@ -62,7 +71,7 @@ final class Linux {
         List<String> cmd = new ArrayList<>();
         cmd.add(proot(c).getAbsolutePath());
         cmd.add("--kill-on-exit");
-        cmd.add("--link2symlink");
+        if (link2symlink(c)) cmd.add("--link2symlink");
         cmd.add("-0");
         cmd.add("-r");
         cmd.add(rootfs(c).getAbsolutePath());
