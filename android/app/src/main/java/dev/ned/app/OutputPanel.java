@@ -38,7 +38,7 @@ final class OutputPanel extends LinearLayout {
     private final TextView title;
     private final Button stopBtn;
     private final List<String> lines = new ArrayList<>();
-    private final BaseAdapter adapter;
+    private BaseAdapter adapter;
     private final ListView list;
     private volatile Process proc;
     private int generation;
@@ -66,7 +66,7 @@ final class OutputPanel extends LinearLayout {
         head.addView(small("Terminal", v -> host.runInTerminal()));
         head.addView(small("Clear", v -> {
             lines.clear();
-            this.adapter.notifyDataSetChanged();
+            adapter.notifyDataSetChanged();
         }));
         head.addView(small("✕", v -> {
             stop();
