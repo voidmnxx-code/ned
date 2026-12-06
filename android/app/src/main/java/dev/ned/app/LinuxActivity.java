@@ -42,11 +42,11 @@ public final class LinuxActivity extends Activity {
     private Button installBtn, runBtn, deleteBtn;
     private volatile boolean busy;
 
-    private File base() { return new File(getFilesDir(), "linux/alpine"); }
-    private File rootfs() { return new File(base(), "rootfs"); }
-    private File tmpDir() { return new File(getFilesDir(), "tmp"); }
-    private File proot() { return new File(getApplicationInfo().nativeLibraryDir, "libproot.so"); }
-    private boolean installed() { return new File(base(), ".installed").exists(); }
+    private File base() { return Linux.base(this); }
+    private File rootfs() { return Linux.rootfs(this); }
+    private File tmpDir() { return Linux.tmp(this); }
+    private File proot() { return Linux.proot(this); }
+    private boolean installed() { return Linux.installed(this); }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -62,6 +62,7 @@ public final class LinuxActivity extends Activity {
         installBtn = button(bar, "Install Alpine", v -> start(this::install));
         runBtn = button(bar, "Run test", v -> start(this::runTest));
         deleteBtn = button(bar, "Delete", v -> confirmDelete());
+        button(bar, "Terminal", v -> startActivity(new android.content.Intent(this, TerminalActivity.class)));
         root.addView(bar);
 
         logView = new TextView(this);
@@ -157,8 +158,7 @@ public final class LinuxActivity extends Activity {
             archive.delete();
             new File(rootfs(), "root").mkdirs();
             new File(rootfs(), "tmp").mkdirs();
-            writeText(new File(rootfs(), "etc/resolv.conf"), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
-            tmpDir().mkdirs();
+            Linux.prepare(this);
             new File(base(), ".installed").createNewFile();
             log("Installed. Press 'Run test'.");
         } catch (Exception e) {
@@ -247,29 +247,7 @@ public final class LinuxActivity extends Activity {
     // ---- run ----
 
     private List<String> prootCommand(String script) {
-        List<String> cmd = new ArrayList<>();
-        cmd.add(proot().getAbsolutePath());
-        cmd.add("--kill-on-exit");
-        cmd.add("--link2symlink");
-        cmd.add("-0");
-        cmd.add("-r");
-        cmd.add(rootfs().getAbsolutePath());
-        cmd.add("-b");
-        cmd.add("/dev");
-        cmd.add("-b");
-        cmd.add("/proc");
-        cmd.add("-w");
-        cmd.add("/root");
-        cmd.add("/usr/bin/env");
-        cmd.add("-i");
-        cmd.add("HOME=/root");
-        cmd.add("PATH=" + PATH_ENV);
-        cmd.add("TERM=xterm-256color");
-        cmd.add("LANG=C.UTF-8");
-        cmd.add("/bin/sh");
-        cmd.add("-c");
-        cmd.add(script);
-        return cmd;
+        return Linux.command(this, "/bin/sh", "-c", script);
     }
 
     private int exec(List<String> cmd, boolean noSeccomp) throws Exception {
@@ -308,15 +286,20 @@ public final class LinuxActivity extends Activity {
         String script = "uname -a; echo; head -3 /etc/os-release; echo; id; echo; apk --version; "
                 + "echo hello-from-alpine > /tmp/t && cat /tmp/t; ls /";
         try {
-            int code = exec(prootCommand(script), false);
+            int code = exec(prootCommand(script), Linux.noSeccomp(this));
             log("exit code " + code);
-            if (code != 0) {
+            if (code == 0 && !Linux.noSeccomp(this)) {
+                log("SUCCESS: Linux userland runs inside the app.");
+            } else if (code == 0) {
+                log("SUCCESS (without seccomp acceleration).");
+            } else {
                 log("\nRetrying without seccomp acceleration (PROOT_NO_SECCOMP=1)...");
                 code = exec(prootCommand(script), true);
                 log("exit code " + code);
-                if (code == 0) log("Works only without seccomp: slower, but usable.");
-            } else {
-                log("SUCCESS: Linux userland runs inside the app.");
+                if (code == 0) {
+                    Linux.setNoSeccomp(this, true);
+                    log("Works only without seccomp: slower, but usable. The terminal will use this mode.");
+                }
             }
         } catch (Exception e) {
             log("Run failed: " + e);

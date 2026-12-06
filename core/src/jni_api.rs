@@ -2,8 +2,8 @@
 //! Method names intentionally contain no underscores (JNI name mangling).
 
 use crate::editor::Editor;
-use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jint, jintArray, jlong, jstring};
+use jni::objects::{JByteArray, JClass, JIntArray, JObjectArray, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jstring};
 use jni::JNIEnv;
 use std::ptr::null_mut;
 
@@ -214,4 +214,201 @@ pub extern "system" fn Java_dev_ned_app_Native_untar(mut env: JNIEnv, _c: JClass
         Err(e) => format!("ERR {}", e),
     };
     to_jstring(&mut env, &msg)
+}
+
+// ---------------------------------------------------------------- PTY
+
+use crate::pty::{self, Pty};
+use crate::term::Term;
+use std::sync::Mutex;
+
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+fn set_error(msg: String) {
+    if let Ok(mut e) = LAST_ERROR.lock() {
+        *e = msg;
+    }
+}
+
+fn pty_ref<'a>(h: jlong) -> Option<&'a Pty> {
+    if h == 0 {
+        None
+    } else {
+        // SAFETY: created by ptyOpen, freed only by ptyFree (called by the single reader thread).
+        Some(unsafe { &*(h as *const Pty) })
+    }
+}
+
+fn strings(env: &mut JNIEnv, arr: &JObjectArray) -> Option<Vec<String>> {
+    let n = env.get_array_length(arr).ok()?;
+    let mut v = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let o = env.get_object_array_element(arr, i).ok()?;
+        let js = JString::from(o);
+        let s: String = env.get_string(&js).ok()?.into();
+        v.push(s);
+    }
+    Some(v)
+}
+
+/// argv, env ("K=V" entries), cwd ("" = inherit). Returns a handle, or 0 (see ptyError).
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyOpen(mut env: JNIEnv, _c: JClass, argv: JObjectArray, envp: JObjectArray, cwd: JString, rows: jint, cols: jint) -> jlong {
+    let (Some(argv), Some(envs), Some(cwd)) = (strings(&mut env, &argv), strings(&mut env, &envp), read(&mut env, &cwd)) else {
+        set_error("bad arguments".into());
+        return 0;
+    };
+    let pairs: Vec<(String, String)> = envs
+        .iter()
+        .filter_map(|e| e.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect();
+    let cwd = if cwd.is_empty() { None } else { Some(cwd.as_str()) };
+    match pty::spawn(&argv, &pairs, cwd, rows.clamp(1, 1000) as u16, cols.clamp(1, 1000) as u16) {
+        Ok(p) => Box::into_raw(Box::new(p)) as jlong,
+        Err(e) => {
+            set_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyError(mut env: JNIEnv, _c: JClass) -> jstring {
+    let s = LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default();
+    to_jstring(&mut env, &s)
+}
+
+/// Blocking. Returns bytes read, or -1 when the session has ended.
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyRead(env: JNIEnv, _c: JClass, h: jlong, buf: JByteArray) -> jint {
+    let Some(p) = pty_ref(h) else { return -1 };
+    let len = env.get_array_length(&buf).unwrap_or(0).max(0) as usize;
+    if len == 0 {
+        return 0;
+    }
+    let mut tmp = vec![0u8; len.min(65536)];
+    match p.read(&mut tmp) {
+        Ok(0) | Err(_) => -1,
+        Ok(n) => {
+            // SAFETY: u8 and i8 have the same layout.
+            let signed = unsafe { std::slice::from_raw_parts(tmp.as_ptr() as *const i8, n) };
+            let _ = env.set_byte_array_region(&buf, 0, signed);
+            n as jint
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyWrite(env: JNIEnv, _c: JClass, h: jlong, data: JByteArray, len: jint) -> jboolean {
+    let Some(p) = pty_ref(h) else { return 0 };
+    let Ok(v) = env.convert_byte_array(&data) else { return 0 };
+    let n = (len.max(0) as usize).min(v.len());
+    p.write_all(&v[..n]).is_ok() as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyResize(_e: JNIEnv, _c: JClass, h: jlong, rows: jint, cols: jint) {
+    if let Some(p) = pty_ref(h) {
+        p.resize(rows.clamp(1, 1000) as u16, cols.clamp(1, 1000) as u16);
+    }
+}
+
+/// Hang up the session; the reader thread then sees EOF.
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyKill(_e: JNIEnv, _c: JClass, h: jlong) {
+    if let Some(p) = pty_ref(h) {
+        p.kill();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyWait(_e: JNIEnv, _c: JClass, h: jlong) -> jint {
+    pty_ref(h).map(|p| p.wait()).unwrap_or(-1)
+}
+
+/// Only the reader thread may call this, after its read returned -1.
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_ptyFree(_e: JNIEnv, _c: JClass, h: jlong) {
+    if h != 0 {
+        drop(unsafe { Box::from_raw(h as *mut Pty) });
+    }
+}
+
+// ---------------------------------------------------------------- terminal emulator
+
+fn term_mut<'a>(h: jlong) -> Option<&'a mut Term> {
+    if h == 0 {
+        None
+    } else {
+        Some(unsafe { &mut *(h as *mut Term) })
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termNew(_e: JNIEnv, _c: JClass, rows: jint, cols: jint) -> jlong {
+    Box::into_raw(Box::new(Term::new(rows.clamp(1, 1000) as usize, cols.clamp(1, 1000) as usize))) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termFree(_e: JNIEnv, _c: JClass, h: jlong) {
+    if h != 0 {
+        drop(unsafe { Box::from_raw(h as *mut Term) });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termFeed(env: JNIEnv, _c: JClass, h: jlong, data: JByteArray, len: jint) {
+    let (Some(t), Ok(v)) = (term_mut(h), env.convert_byte_array(&data)) else { return };
+    t.feed(&v[..(len.max(0) as usize).min(v.len())]);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termResize(_e: JNIEnv, _c: JClass, h: jlong, rows: jint, cols: jint) {
+    if let Some(t) = term_mut(h) {
+        t.resize(rows.clamp(1, 1000) as usize, cols.clamp(1, 1000) as usize);
+    }
+}
+
+/// Fills `out` with 4 ints per cell (char, fg, bg, attrs) for the visible screen, `offset` lines scrolled back.
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termDump(env: JNIEnv, _c: JClass, h: jlong, offset: jint, out: JIntArray) {
+    let Some(t) = term_mut(h) else { return };
+    let want = t.rows() * t.cols() * 4;
+    let have = env.get_array_length(&out).unwrap_or(0).max(0) as usize;
+    let mut v = vec![0i32; want];
+    t.dump(offset.max(0) as usize, &mut v);
+    v.truncate(have);
+    let _ = env.set_int_array_region(&out, 0, &v);
+}
+
+/// {row, col, visible, scrollbackLines, appCursor, bracketedPaste, altScreen}
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termState(env: JNIEnv, _c: JClass, h: jlong) -> jintArray {
+    let v: Vec<i32> = match term_mut(h) {
+        Some(t) => {
+            let (r, c, vis) = t.cursor();
+            vec![r as i32, c as i32, vis as i32, t.scrollback_len() as i32, t.app_cursor() as i32, t.bracketed_paste() as i32, t.alt_screen() as i32]
+        }
+        None => vec![0; 7],
+    };
+    match env.new_int_array(v.len() as jint) {
+        Ok(arr) => {
+            let _ = env.set_int_array_region(&arr, 0, &v);
+            arr.into_raw()
+        }
+        Err(_) => null_mut(),
+    }
+}
+
+/// Bytes the emulator wants sent back to the program (may be empty).
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termReply(env: JNIEnv, _c: JClass, h: jlong) -> jbyteArray {
+    let v = term_mut(h).map(|t| t.take_reply()).unwrap_or_default();
+    env.byte_array_from_slice(&v).map(|a| a.into_raw()).unwrap_or(null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_termTitle(mut env: JNIEnv, _c: JClass, h: jlong) -> jstring {
+    let s = term_mut(h).map(|t| t.title().to_string()).unwrap_or_default();
+    to_jstring(&mut env, &s)
 }

@@ -3,5 +3,7 @@
 pub mod buffer;
 pub mod editor;
 pub mod highlight;
+pub mod pty;
+pub mod term;
 pub mod untar;
 mod jni_api;

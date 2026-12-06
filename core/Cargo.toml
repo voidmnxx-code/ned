@@ -12,6 +12,9 @@ crate-type = ["cdylib", "rlib"]
 jni = "0.21"
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+libc = "0.2"
+vte = "0.13"
+unicode-width = "0.2"
 
 [profile.release]
 opt-level = "z"

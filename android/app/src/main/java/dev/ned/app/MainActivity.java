@@ -92,6 +92,7 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         addButton(top, "New", v -> newDocument("untitled.txt", null, "", false, false));
         addButton(top, "Open", v -> openDoc());
         addButton(top, "Files", v -> togglePanel());
+        addButton(top, "Terminal", v -> startActivity(new Intent(this, TerminalActivity.class)));
         addButton(top, "Linux", v -> startActivity(new Intent(this, LinuxActivity.class)));
         addButton(top, "Save", v -> save());
         addButton(top, "Undo", v -> ev.doUndo());

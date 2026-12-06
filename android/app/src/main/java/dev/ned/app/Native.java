@@ -38,4 +38,27 @@ final class Native {
     static native int replaceAll(long h, String q, String r, boolean matchCase);
     /** Extracts a .tar.gz; returns "OK entries=N ..." or "ERR ...". Blocking: call off the UI thread. */
     static native String untar(String archive, String dest);
+
+    // ---- PTY (blocking calls: use a background thread) ----
+    static native long ptyOpen(String[] argv, String[] env, String cwd, int rows, int cols);
+    static native String ptyError();
+    /** Bytes read, or -1 when the session ended. */
+    static native int ptyRead(long h, byte[] buf);
+    static native boolean ptyWrite(long h, byte[] data, int len);
+    static native void ptyResize(long h, int rows, int cols);
+    static native void ptyKill(long h);
+    static native int ptyWait(long h);
+    static native void ptyFree(long h);
+
+    // ---- terminal emulator ----
+    static native long termNew(int rows, int cols);
+    static native void termFree(long h);
+    static native void termFeed(long h, byte[] data, int len);
+    static native void termResize(long h, int rows, int cols);
+    /** 4 ints per cell: code point, fg, bg, attrs (colors are tagged: 0 default, 1<<24|idx, 2<<24|rgb). */
+    static native void termDump(long h, int offset, int[] out);
+    /** {row, col, cursorVisible, scrollbackLines, appCursor, bracketedPaste, altScreen} */
+    static native int[] termState(long h);
+    static native byte[] termReply(long h);
+    static native String termTitle(long h);
 }
