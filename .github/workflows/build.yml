@@ -64,6 +64,17 @@ jobs:
           install -m 755 proot android/app/src/main/jniLibs/arm64-v8a/libproot.so
           ls -l android/app/src/main/jniLibs/arm64-v8a/
 
+      - name: Build the hard-link shim for the Linux guest
+        run: |
+          set -e
+          BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$BIN/aarch64-linux-android24-clang" -nostdlib -shared -fPIC -O2 -fno-stack-protector -Wall \
+            -Wl,-z,max-page-size=16384 -Wl,-soname,ned-link.so -o ned-link.so shim/ned_link.c
+          "$BIN/llvm-strip" ned-link.so
+          mkdir -p android/app/src/main/assets
+          install -m 644 ned-link.so android/app/src/main/assets/ned-link.so
+          ls -l android/app/src/main/assets/
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9

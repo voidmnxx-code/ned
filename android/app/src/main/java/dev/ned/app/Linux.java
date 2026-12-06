@@ -36,11 +36,11 @@ final class Linux {
 
     /** proot emulates hard links with symlinks (needed where the filesystem refuses real links). */
     static boolean link2symlink(Context c) {
-        return c.getSharedPreferences("linux", Context.MODE_PRIVATE).getBoolean("l2s", true);
+        return c.getSharedPreferences("linux", Context.MODE_PRIVATE).getBoolean("l2s2", false);
     }
 
     static void setLink2symlink(Context c, boolean v) {
-        c.getSharedPreferences("linux", Context.MODE_PRIVATE).edit().putBoolean("l2s", v).apply();
+        c.getSharedPreferences("linux", Context.MODE_PRIVATE).edit().putBoolean("l2s2", v).apply();
     }
 
     static void setNoSeccomp(Context c, boolean v) {
@@ -54,6 +54,7 @@ final class Linux {
         new File(r, "tmp").mkdirs();
         new File(r, "workspace").mkdirs();
         tmp(c).mkdirs();
+        installShim(c, r);
         File resolv = new File(r, "etc/resolv.conf");
         if (!resolv.exists()) {
             resolv.getParentFile().mkdirs();
@@ -62,6 +63,28 @@ final class Linux {
             } catch (IOException ignored) {
                 // DNS will not work, the shell still will
             }
+        }
+    }
+
+    /** Copies the hard-link shim (see shim/ned_link.c) into the guest; Android refuses link(2) for apps. */
+    private static void installShim(Context c, File rootfs) {
+        File dst = new File(rootfs, "usr/lib/ned-link.so");
+        try (java.io.InputStream in = c.getAssets().open("ned-link.so")) {
+            byte[] data = new byte[in.available()];
+            int n = 0;
+            while (n < data.length) {
+                int k = in.read(data, n, data.length - n);
+                if (k < 0) break;
+                n += k;
+            }
+            if (dst.exists() && dst.length() == n) return;
+            dst.getParentFile().mkdirs();
+            try (FileOutputStream o = new FileOutputStream(dst)) {
+                o.write(data, 0, n);
+            }
+            dst.setReadable(true, false);
+        } catch (IOException ignored) {
+            // without the shim only hard links fail
         }
     }
 
@@ -90,6 +113,7 @@ final class Linux {
         cmd.add("-i");
         cmd.add("HOME=/root");
         cmd.add("PATH=" + GUEST_PATH);
+        if (new File(rootfs(c), "usr/lib/ned-link.so").exists()) cmd.add("LD_PRELOAD=/usr/lib/ned-link.so");
         cmd.add("TERM=xterm-256color");
         cmd.add("COLORTERM=truecolor");
         cmd.add("LANG=C.UTF-8");
