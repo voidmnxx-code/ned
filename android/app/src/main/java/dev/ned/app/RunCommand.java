@@ -35,6 +35,6 @@ final class RunCommand {
             case "rs": run = need("rustc", "rust") + " && " + need("cc", "gcc musl-dev") + " && rustc " + f + " -o /tmp/ned_out && /tmp/ned_out"; break;
             default: return null;
         }
-        return "clear; cd " + q(dir) + " && " + run;
+        return "cd " + q(dir) + " && " + run;
     }
 }

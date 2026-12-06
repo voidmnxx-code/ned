@@ -146,6 +146,12 @@ final class EditorView extends View {
     void doRedo() { if (h != 0) { Native.redo(h); composing = 0; changed(); } }
     void doMove(int dir) { doMove(dir, shiftSticky); }
     void doMove(int dir, boolean extend) { if (h != 0) { composing = 0; Native.move(h, dir, extend); changed(); } }
+    void gotoLine(int line, int col) {
+        if (h == 0) return;
+        composing = 0;
+        Native.setCursor(h, line, col, false);
+        changed();
+    }
     void doBackspace() { if (h != 0) { Native.backspace(h); changed(); } }
     void doDelete() { if (h != 0) { Native.deleteFwd(h); changed(); } }
 

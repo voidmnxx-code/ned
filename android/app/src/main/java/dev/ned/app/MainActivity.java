@@ -67,6 +67,8 @@ public final class MainActivity extends Activity implements EditorView.Listener,
     private LinearLayout tabRow;
     private HorizontalScrollView tabScroll;
     private ProjectPanel panel;
+    private OutputPanel output;
+    private String lastRun;
     private LinearLayout findBar;
     private EditText findField, replaceField;
     private CheckBox caseBox;
@@ -127,6 +129,22 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         panel.setElevation(dp(8));
         body.addView(panel, new FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
         root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        output = new OutputPanel(this, new OutputPanel.Host() {
+            @Override public void openAt(File file, int line, int col) {
+                openUri(Uri.fromFile(file));
+                if (cur != null && Uri.fromFile(file).equals(cur.uri)) ev.gotoLine(line - 1, col - 1);
+            }
+
+            @Override public void runInTerminal() {
+                if (lastRun == null) return;
+                Intent i = new Intent(MainActivity.this, TerminalActivity.class);
+                i.putExtra("run", "clear; " + lastRun);
+                startActivity(i);
+            }
+        });
+        output.setVisibility(View.GONE);
+        root.addView(output, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
 
         LinearLayout keys = new LinearLayout(this);
         addButton(keys, "◀", v -> ev.doMove(0));
@@ -464,9 +482,8 @@ public final class MainActivity extends Activity implements EditorView.Listener,
             Toast.makeText(this, "No runner for this file type", Toast.LENGTH_LONG).show();
             return;
         }
-        Intent i = new Intent(this, TerminalActivity.class);
-        i.putExtra("run", cmd);
-        startActivity(i);
+        lastRun = cmd;
+        output.run(cur.name, cmd, new File(cur.uri.getPath()).getParentFile());
     }
 
     private void save() {
