@@ -60,10 +60,49 @@ done:
     return r;
 }
 
+/* Failures are appended to /tmp/ned-sys.log so they can be read back (apk hides the errno). */
+static void logfail(const char *what, L err, const char *a, const char *b) {
+    L fd = sc(56, -100, (L)"/tmp/ned-sys.log", 0x1 | 0x40 | 0x400 /* O_WRONLY|O_CREAT|O_APPEND */, 0644, 0);
+    if (fd < 0) return;
+    char buf[1100];
+    int n = 0;
+    const char *parts[4] = {what, 0, a, b};
+    char num[12];
+    int k = 0;
+    L e = err < 0 ? -err : err;
+    do { num[k++] = (char)('0' + e % 10); e /= 10; } while (e && k < 11);
+    for (int i = 0; i < 4; i++) {
+        if (i == 1) {
+            buf[n++] = ' ';
+            while (k) buf[n++] = num[--k];
+            buf[n++] = ' ';
+            continue;
+        }
+        const char *p = parts[i];
+        if (i == 3) { buf[n++] = ' '; buf[n++] = '>'; buf[n++] = ' '; }
+        if (!p) p = "?";
+        for (int j = 0; p[j] && n < 1080; j++) buf[n++] = p[j];
+    }
+    buf[n++] = '\n';
+    sc(S_WRITE, fd, (L)buf, n, 0, 0);
+    sc(S_CLOSE, fd, 0, 0, 0, 0);
+}
+
+int renameat(int od, const char *op, int nd, const char *np) {
+    L r = sc(38 /* renameat */, od, (L)op, nd, (L)np, 0);
+    if (r < 0) logfail("renameat", r, op, np);
+    return r == 0 ? 0 : fail(r);
+}
+
+int rename(const char *op, const char *np) {
+    return renameat(-100, op, -100, np);
+}
+
 int linkat(int od, const char *op, int nd, const char *np, int flags) {
     L r = sc(S_LINKAT, od, (L)op, nd, (L)np, flags);
     if (r == 0) return 0;
     if (r == -EPERM_ || r == -EACCES_ || r == -EMLINK_) r = copy_instead(od, op, nd, np);
+    if (r < 0) logfail("linkat", r, op, np);
     return r == 0 ? 0 : fail(r);
 }
 
