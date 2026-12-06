@@ -29,3 +29,7 @@ The APK bundles the static `proot` v5.3.0 aarch64 binary (GPL-2.0, downloaded an
 from the upstream release; source: https://github.com/proot-me/proot/tree/v5.3.0). Root filesystems (Alpine by default)
 are downloaded on demand, so the APK stays small. The app targets API 28 on purpose, which allows it to execute
 the files it unpacks; it is distributed from GitHub, not Google Play.
+
+## Fonts
+
+The terminal and editor bundle a subset of JetBrains Mono (SIL OFL 1.1, see `android/app/src/main/assets/fonts/OFL.txt`).

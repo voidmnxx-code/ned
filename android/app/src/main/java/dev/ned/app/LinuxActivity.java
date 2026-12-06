@@ -10,6 +10,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -39,7 +40,7 @@ public final class LinuxActivity extends Activity {
 
     private TextView logView;
     private ScrollView scroll;
-    private Button installBtn, runBtn, deleteBtn;
+    private Button installBtn, runBtn, diagBtn, deleteBtn;
     private volatile boolean busy;
 
     private File base() { return Linux.base(this); }
@@ -59,11 +60,16 @@ public final class LinuxActivity extends Activity {
         LinearLayout bar = new LinearLayout(this);
         bar.setPadding(dp(4), dp(4), dp(4), dp(4));
         bar.setBackgroundColor(0xFF181825);
-        installBtn = button(bar, "Install Alpine", v -> start(this::install));
+        installBtn = button(bar, "Install Alpine", v -> chooseVersion());
         runBtn = button(bar, "Run test", v -> start(this::runTest));
-        deleteBtn = button(bar, "Delete", v -> confirmDelete());
+        diagBtn = button(bar, "Diagnose", v -> start(this::diagnose));
         button(bar, "Terminal", v -> startActivity(new android.content.Intent(this, TerminalActivity.class)));
-        root.addView(bar);
+        deleteBtn = button(bar, "Delete", v -> confirmDelete());
+        HorizontalScrollView barScroll = new HorizontalScrollView(this);
+        barScroll.setHorizontalScrollBarEnabled(false);
+        barScroll.setBackgroundColor(0xFF181825);
+        barScroll.addView(bar);
+        root.addView(barScroll);
 
         logView = new TextView(this);
         logView.setTypeface(android.graphics.Typeface.MONOSPACE);
@@ -117,6 +123,7 @@ public final class LinuxActivity extends Activity {
         runOnUiThread(() -> {
             installBtn.setEnabled(!v);
             runBtn.setEnabled(!v);
+            diagBtn.setEnabled(!v);
             deleteBtn.setEnabled(!v);
         });
     }
@@ -137,10 +144,19 @@ public final class LinuxActivity extends Activity {
 
     // ---- install ----
 
-    private void install() {
+    private void chooseVersion() {
+        new AlertDialog.Builder(this)
+                .setTitle("Alpine release")
+                .setItems(new String[]{"3.22 - apk 2 (recommended with proot)", "Latest stable (newest apk)"}, (d, which) ->
+                        start(() -> install(which == 0 ? "v3.22" : "latest-stable")))
+                .show();
+    }
+
+    private void install(String branch) {
         try {
-            log("\n== Install ==");
-            String yaml = new String(fetch(ALPINE_INDEX + "latest-releases.yaml"), StandardCharsets.UTF_8);
+            log("\n== Install (" + branch + ") ==");
+            final String idx = "https://dl-cdn.alpinelinux.org/alpine/" + branch + "/releases/aarch64/";
+            String yaml = new String(fetch(idx + "latest-releases.yaml"), StandardCharsets.UTF_8);
             String[] rel = parseMinirootfs(yaml);
             if (rel == null) {
                 log("Could not find alpine-minirootfs in the release index.");
@@ -149,7 +165,7 @@ public final class LinuxActivity extends Activity {
             log("Latest: " + rel[0]);
             base().mkdirs();
             File archive = new File(base(), rel[0]);
-            download(ALPINE_INDEX + rel[0], archive, rel[1]);
+            download(idx + rel[0], archive, rel[1]);
             log("Checksum OK. Unpacking...");
             deleteRecursive(rootfs());
             String r = Native.untar(archive.getAbsolutePath(), rootfs().getAbsolutePath());
@@ -303,6 +319,36 @@ public final class LinuxActivity extends Activity {
             }
         } catch (Exception e) {
             log("Run failed: " + e);
+        }
+    }
+
+    /** Checks the pieces apk needs one by one, to see which syscall or network step is refused. */
+    private void diagnose() {
+        log("\n== Diagnose ==");
+        if (!installed()) {
+            log("Install Alpine first.");
+            return;
+        }
+        String script = "echo '-- apk'; apk --version; cat /etc/alpine-release; cat /etc/apk/repositories; "
+                + "echo '-- network'; (wget -q -T 15 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/ && echo net-ok) || echo net-FAILED; "
+                + "echo '-- filesystem'; cd /tmp; rm -rf d; mkdir d && cd d; "
+                + "(echo x > a && echo write-ok) || echo write-FAILED; "
+                + "(ln a b && echo hardlink-ok) || echo hardlink-FAILED; "
+                + "(mv a c && echo rename-ok) || echo rename-FAILED; "
+                + "(chmod 755 c && echo chmod-ok) || echo chmod-FAILED; "
+                + "(chown 0:0 c && echo chown-ok) || echo chown-FAILED; "
+                + "(touch -d @0 c && echo utimes-ok) || echo utimes-FAILED; "
+                + "(ln -s c s && echo symlink-ok) || echo symlink-FAILED; "
+                + "(mkfifo f && echo fifo-ok) || echo fifo-FAILED; "
+                + "cd /; rm -rf /tmp/d; "
+                + "echo '-- cache dir'; mkdir -p /var/cache/apk; ls -ld /var/cache/apk; "
+                + "(echo y > /var/cache/apk/probe && mv /var/cache/apk/probe /var/cache/apk/probe2 && rm /var/cache/apk/probe2 && echo cache-ok) || echo cache-FAILED; "
+                + "echo '-- apk update'; apk update; echo \"apk exit: $?\"";
+        try {
+            int code = exec(prootCommand(script), Linux.noSeccomp(this));
+            log("exit code " + code);
+        } catch (Exception e) {
+            log("Diagnose failed: " + e);
         }
     }
 

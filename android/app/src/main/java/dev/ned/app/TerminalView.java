@@ -30,10 +30,8 @@ final class TerminalView extends View implements TerminalSession.Listener {
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint();
-    private final Typeface regular = Typeface.MONOSPACE;
-    private final Typeface bold = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD);
-    private final Typeface italic = Typeface.create(Typeface.MONOSPACE, Typeface.ITALIC);
-    private final Typeface boldItalic = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC);
+    private final Typeface mono;
+    private boolean runsOk;             // true when ASCII advances are uniform, so whole runs may be drawn at once
     private final StringBuilder run = new StringBuilder();
     private final GestureDetector gestures;
 
@@ -54,6 +52,7 @@ final class TerminalView extends View implements TerminalSession.Listener {
 
     TerminalView(Context ctx) {
         super(ctx);
+        mono = Fonts.mono(ctx);
         setFocusable(true);
         setFocusableInTouchMode(true);
         setTextSizeSp(13);
@@ -91,10 +90,11 @@ final class TerminalView extends View implements TerminalSession.Listener {
     // ---- sizing ----
 
     void setTextSizeSp(float sp) {
-        paint.setTypeface(regular);
+        paint.setTypeface(mono);
         paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics()));
         Paint.FontMetrics fm = paint.getFontMetrics();
         cellW = paint.measureText("M");
+        runsOk = Math.abs(paint.measureText("i") - cellW) < 0.5f && Math.abs(paint.measureText("W") - cellW) < 0.5f;
         cellH = (float) Math.ceil(fm.descent - fm.ascent);
         baseline = -fm.ascent;
         if (getWidth() > 0) onSizeChanged(getWidth(), getHeight(), getWidth(), getHeight());
@@ -171,7 +171,9 @@ final class TerminalView extends View implements TerminalSession.Listener {
     }
 
     private void drawRun(Canvas cv, CharSequence text, int col, int row, int fg, int attrs, int cellsWide) {
-        paint.setTypeface((attrs & BOLD) != 0 ? ((attrs & ITALIC) != 0 ? boldItalic : bold) : ((attrs & ITALIC) != 0 ? italic : regular));
+        paint.setTypeface(mono);
+        paint.setFakeBoldText((attrs & BOLD) != 0);
+        paint.setTextSkewX((attrs & ITALIC) != 0 ? -0.2f : 0f);
         paint.setColor(fg);
         float x = col * cellW, y = row * cellH;
         cv.drawText(text, 0, text.length(), x, y + baseline, paint);
@@ -222,7 +224,7 @@ final class TerminalView extends View implements TerminalSession.Listener {
                 }
                 int attrs = cells[o + 3];
                 int fg = fgOf(r, c);
-                if (ch > 0x20 && ch < 0x7f) {
+                if (runsOk && ch > 0x20 && ch < 0x7f) {
                     run.setLength(0);
                     run.append((char) ch);
                     int e = c + 1;

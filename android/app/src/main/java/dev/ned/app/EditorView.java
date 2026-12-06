@@ -51,7 +51,7 @@ final class EditorView extends View {
         density = ctx.getResources().getDisplayMetrics().density;
         setFocusable(true);
         setFocusableInTouchMode(true);
-        text.setTypeface(Typeface.MONOSPACE);
+        text.setTypeface(Fonts.mono(ctx));
         text.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 14, ctx.getResources().getDisplayMetrics()));
         Paint.FontMetrics fm = text.getFontMetrics();
         lineH = fm.descent - fm.ascent + dp(3);
