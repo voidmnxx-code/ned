@@ -20,6 +20,7 @@ final class Native {
     static native void deleteFwd(long h);
     /** 0 left, 1 right, 2 up, 3 down, 4 home, 5 end, 6 doc start, 7 doc end. */
     static native void move(long h, int dir, boolean extend);
+    static native void typeChar(long h, int codePoint);
     static native void setCursor(long h, int line, int col, boolean extend);
     static native int cursorLine(long h);
     static native int cursorCol(long h);

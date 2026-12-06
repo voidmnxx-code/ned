@@ -127,6 +127,11 @@ final class EditorView extends View {
 
     void typeText(String s) {
         if (h == 0 || s.isEmpty()) return;
+        if (s.codePointCount(0, s.length()) == 1 && s.charAt(0) != '\n' && s.charAt(0) != '\r') {
+            Native.typeChar(h, s.codePointAt(0));       // brackets and quotes pair up, closers are typed over
+            changed();
+            return;
+        }
         StringBuilder run = new StringBuilder();
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);

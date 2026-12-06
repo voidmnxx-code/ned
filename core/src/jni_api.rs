@@ -71,6 +71,13 @@ pub extern "system" fn Java_dev_ned_app_Native_insert(mut env: JNIEnv, _c: JClas
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_typeChar(_e: JNIEnv, _c: JClass, h: jlong, cp: jint) {
+    if let (Some(c), Some(e)) = (char::from_u32(cp as u32), ed(h)) {
+        e.type_char(c);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_ned_app_Native_newline(_e: JNIEnv, _c: JClass, h: jlong) {
     if let Some(e) = ed(h) {
         e.newline();

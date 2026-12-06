@@ -232,6 +232,65 @@ impl Editor {
         self.insert_inner(text, had);
     }
 
+    fn char_at(&self, p: Pos) -> Option<char> {
+        self.buf.line(p.line).chars().nth(p.col)
+    }
+
+    fn before_cursor(&self) -> Option<char> {
+        if self.cur.col == 0 {
+            None
+        } else {
+            self.char_at(Pos { line: self.cur.line, col: self.cur.col - 1 })
+        }
+    }
+
+    /// One typed character with bracket/quote pairing: wraps a selection, types over an existing closer
+    /// and inserts `()`/`[]`/`{}`/quotes together with the cursor between them.
+    pub fn type_char(&mut self, ch: char) {
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' | '`' | '\'' => Some(ch),
+            _ => None,
+        };
+        // wrap the selection
+        if let (Some(c), Some((s, e))) = (close, self.selection()) {
+            let inner = self.buf.slice(s, e);
+            if !inner.contains('\n') {
+                self.delete_selection();
+                let text = format!("{}{}{}", ch, inner, c);
+                self.insert_inner(&text, true);
+                let a = Pos { line: s.line, col: s.col + 1 };
+                self.anchor = Some(a);
+                self.cur = Pos { line: s.line, col: s.col + 1 + inner.chars().count() };
+                return;
+            }
+        }
+        let next = self.char_at(self.cur);
+        // type over a closer that is already there
+        if matches!(ch, ')' | ']' | '}' | '"' | '`' | '\'') && next == Some(ch) && self.selection().is_none() {
+            self.cur.col += 1;
+            return;
+        }
+        if let Some(c) = close {
+            let quote = ch == c;
+            let prev = self.before_cursor();
+            let word_before = prev.map(|p| p.is_alphanumeric() || p == '_').unwrap_or(false);
+            let open_before = quote && prev.map(|p| matches!(p, '<' | '&' | '\\')).unwrap_or(false);
+            let next_ok = next.map(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | '>')).unwrap_or(true);
+            if next_ok && !(quote && (word_before || open_before)) && self.selection().is_none() {
+                let before = self.cur;
+                let text = format!("{}{}", ch, c);
+                let end = self.buf.insert(before, &text);
+                self.cur = Pos { line: before.line, col: before.col + 1 };
+                self.record(Edit { pos: before, text, inserted: true, before, after: end, chain: false });
+                return;
+            }
+        }
+        self.insert(&ch.to_string());
+    }
+
     /// Newline with auto-indent (keeps indentation, adds a level after `{`, `[`, `(` or `:` in Python).
     pub fn newline(&mut self) {
         let had = self.delete_selection();
@@ -243,12 +302,31 @@ impl Editor {
         if trimmed.ends_with('{') || trimmed.ends_with('[') || trimmed.ends_with('(') || (py && trimmed.ends_with(':')) {
             indent.push_str("    ");
         }
+        let between = self.before_cursor().map(|o| matches!(o, '{' | '[' | '(')).unwrap_or(false)
+            && matches!((self.before_cursor(), self.char_at(self.cur)), (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')')));
+        if between {
+            let base: String = indent.chars().take(indent.chars().count().saturating_sub(4)).collect();
+            self.insert_inner(&format!("\n{}\n{}", indent, base), had);
+            self.cur = Pos { line: self.cur.line - 1, col: indent.chars().count() };
+            return;
+        }
         self.insert_inner(&format!("\n{}", indent), had);
     }
 
     pub fn backspace(&mut self) {
         if self.delete_selection() || self.cur == Pos::default() {
             return;
+        }
+        if let (Some(o), Some(c)) = (self.before_cursor(), self.char_at(self.cur)) {
+            if matches!((o, c), ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('`', '`') | ('\'', '\'')) {
+                let start = Pos { line: self.cur.line, col: self.cur.col - 1 };
+                let end = Pos { line: self.cur.line, col: self.cur.col + 1 };
+                let before = self.cur;
+                let removed = self.buf.delete(start, end);
+                self.cur = start;
+                self.record(Edit { pos: start, text: removed, inserted: false, before, after: start, chain: false });
+                return;
+            }
         }
         let start = if self.cur.col > 0 {
             Pos { line: self.cur.line, col: self.cur.col - 1 }
@@ -600,5 +678,60 @@ mod tests {
         assert_eq!(e.text(), "X b yy b yy");
         e.undo();
         assert_eq!(e.text(), "X b a b a");
+    }
+
+    #[test]
+    fn auto_pairs() {
+        let mut e = Editor::new();
+        e.type_char('(');
+        assert_eq!(e.text(), "()");
+        assert_eq!(e.cursor(), p(0, 1));
+        e.type_char('a');
+        e.type_char(')');
+        assert_eq!(e.text(), "(a)");
+        assert_eq!(e.cursor(), p(0, 3));
+        // backspace removes an empty pair
+        let mut e = Editor::new();
+        e.type_char('[');
+        e.backspace();
+        assert_eq!(e.text(), "");
+        // undo takes the pair back as one step
+        let mut e = Editor::new();
+        e.type_char('{');
+        e.type_char('x');
+        e.undo();
+        assert_eq!(e.text(), "{}");
+        e.undo();
+        assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn auto_pairs_quotes_and_selection() {
+        let mut e = Editor::new();
+        for c in "don".chars() {
+            e.type_char(c);
+        }
+        e.type_char('\'');
+        assert_eq!(e.text(), "don'");           // apostrophe after a word is not paired
+        let mut e = ed("abc");
+        e.set_cursor(0, 0, false);
+        e.set_cursor(0, 3, true);
+        e.type_char('"');
+        assert_eq!(e.text(), "\"abc\"");
+        assert_eq!(e.selected_text(), "abc");
+        let mut e = ed("x)");
+        e.set_cursor(0, 1, false);
+        e.type_char(')');
+        assert_eq!(e.text(), "x)");
+        assert_eq!(e.cursor(), p(0, 2));
+    }
+
+    #[test]
+    fn enter_between_braces() {
+        let mut e = Editor::new();
+        e.type_char('{');
+        e.newline();
+        assert_eq!(e.text(), "{\n    \n}");
+        assert_eq!(e.cursor(), p(1, 4));
     }
 }
