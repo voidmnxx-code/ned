@@ -32,7 +32,7 @@ final class RunCommand {
             case "java": run = need("java", "openjdk17") + " && java " + f; break;
             case "c": run = need("gcc", "gcc musl-dev") + " && gcc " + f + " -o /tmp/ned_out && /tmp/ned_out"; break;
             case "cpp": case "cc": run = need("g++", "g++ musl-dev") + " && g++ " + f + " -o /tmp/ned_out && /tmp/ned_out"; break;
-            case "rs": run = need("rustc", "rust") + " && rustc " + f + " -o /tmp/ned_out && /tmp/ned_out"; break;
+            case "rs": run = need("rustc", "rust") + " && " + need("cc", "gcc musl-dev") + " && rustc " + f + " -o /tmp/ned_out && /tmp/ned_out"; break;
             default: return null;
         }
         return "clear; cd " + q(dir) + " && " + run;
