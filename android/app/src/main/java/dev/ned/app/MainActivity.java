@@ -104,6 +104,7 @@ public final class MainActivity extends Activity implements EditorView.Listener,
             panel.setVisibility(View.VISIBLE);
         });
         addButton(top, "Run", v -> run());
+        addButton(top, "Git", v -> gitMenu());
         addButton(top, "Terminal", v -> startActivity(new Intent(this, TerminalActivity.class)));
         addButton(top, "Linux", v -> startActivity(new Intent(this, LinuxActivity.class)));
         addButton(top, "Save", v -> save());
@@ -460,6 +461,87 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(i, REQ_TREE);
+    }
+
+    // ---------------------------------------------------------------- Git (runs in the output panel)
+
+    private static final String NEED_GIT = "{ command -v git >/dev/null || apk add git; }";
+
+    private File gitDir() {
+        File w = Linux.workspace(this);
+        if (cur != null && cur.uri != null && "file".equals(cur.uri.getScheme()) && w != null
+                && cur.uri.getPath().startsWith(w.getAbsolutePath() + "/")) {
+            return new File(cur.uri.getPath()).getParentFile();
+        }
+        return w;
+    }
+
+    private void gitRun(String label, String args) {
+        File dir = gitDir();
+        File w = Linux.workspace(this);
+        if (dir == null || w == null) return;
+        if (!Linux.installed(this)) {
+            startActivity(new Intent(this, LinuxActivity.class));
+            return;
+        }
+        for (Doc d : docs) if (d.uri != null && d.dirty() && "file".equals(d.uri.getScheme())) write(d, d.uri);
+        String guest = "/workspace" + dir.getAbsolutePath().substring(w.getAbsolutePath().length());
+        lastRun = "cd " + RunCommand.q(guest) + " && " + args;
+        output.run(label, NEED_GIT + " && " + lastRun, dir);
+    }
+
+    private void ask(String title, String hint, boolean secret, java.util.function.Consumer<String> ok) {
+        EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setHint(hint);
+        if (secret) et.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        new AlertDialog.Builder(this).setTitle(title).setView(et)
+                .setPositiveButton("OK", (d, w) -> {
+                    String s = et.getText().toString().trim();
+                    if (!s.isEmpty()) ok.accept(s);
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void gitMenu() {
+        String[] items = {"Status", "Diff", "Log", "Commit all...", "Pull", "Push", "Clone...", "Init",
+                "Name, email and token..."};
+        new AlertDialog.Builder(this).setTitle("Git").setItems(items, (d, which) -> {
+            switch (which) {
+                case 0: gitRun("git status", "git status"); break;
+                case 1: gitRun("git diff", "git --no-pager diff"); break;
+                case 2: gitRun("git log", "git --no-pager log --oneline -n 30"); break;
+                case 3:
+                    ask("Commit message", "message", false, m -> gitRun("git commit",
+                            "git add -A && git commit -m " + RunCommand.q(m)));
+                    break;
+                case 4: gitRun("git pull", "git pull"); break;
+                case 5: gitRun("git push", "git push"); break;
+                case 6:
+                    ask("Repository URL", "https://github.com/user/repo", false, u -> gitRun("git clone",
+                            "git clone " + RunCommand.q(u)));
+                    break;
+                case 7: gitRun("git init", "git init"); break;
+                default: gitIdentity(); break;
+            }
+        }).show();
+    }
+
+    /** Stores name, email and a GitHub token (https credentials) inside the Linux home. */
+    private void gitIdentity() {
+        ask("Your name", "Jane Doe", false, name -> ask("Your email", "you@example.com", false, mail ->
+                ask("GitHub user name", "user", false, user -> ask("GitHub token (leave a letter to skip)", "ghp_...", true, tok -> {
+                    String script = "git config --global user.name " + RunCommand.q(name)
+                            + " && git config --global user.email " + RunCommand.q(mail);
+                    if (tok.length() > 3) {
+                        script += " && git config --global credential.helper store"
+                                + " && printf 'https://%s:%s@github.com\\n' " + RunCommand.q(user) + " " + RunCommand.q(tok)
+                                + " > ~/.git-credentials && chmod 600 ~/.git-credentials";
+                    }
+                    script += " && git config --global --list | grep -v password";
+                    lastRun = null;
+                    output.run("git identity", NEED_GIT + " && " + script, Linux.workspace(this));
+                }))));
     }
 
     /** Saves the current file and runs it in a Linux terminal (the file must live in the workspace). */

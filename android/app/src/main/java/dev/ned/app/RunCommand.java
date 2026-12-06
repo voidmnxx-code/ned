@@ -4,7 +4,7 @@ package dev.ned.app;
 final class RunCommand {
     private RunCommand() {}
 
-    private static String q(String s) {
+    static String q(String s) {
         return "'" + s.replace("'", "'\\''") + "'";
     }
 
