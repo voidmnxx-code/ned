@@ -334,36 +334,53 @@ public final class LinuxActivity extends Activity {
         }
     }
 
-    /** Checks the pieces apk needs one by one, to see which syscall or network step is refused. */
+    /** Filesystem probes run in a fresh directory; apk needs link/rename to behave. */
+    private static final String FS_PROBE =
+            "D=$(mktemp -d /tmp/diag.XXXXXX) && cd $D && { "
+            + "(echo x > a && echo write-ok) || echo write-FAILED; "
+            + "(ln a b && echo hardlink-ok) || echo hardlink-FAILED; "
+            + "(mv a c && echo rename-ok) || echo rename-FAILED; "
+            + "(echo y > h1 && ln h1 h2 && mv h2 h3 && echo hardlink-then-rename-ok) || echo hardlink-then-rename-FAILED; "
+            + "(ln h1 h4 && mv h1 h5 && cat h4 > /dev/null && echo rename-linked-original-ok) || echo rename-linked-original-FAILED; "
+            + "(chmod 755 c && echo chmod-ok) || echo chmod-FAILED; "
+            + "(chown 0:0 c && echo chown-ok) || echo chown-FAILED; "
+            + "(touch -d @0 c && echo utimes-ok) || echo utimes-FAILED; "
+            + "(ln -s c s && echo symlink-ok) || echo symlink-FAILED; "
+            + "(mkfifo f && echo fifo-ok) || echo fifo-FAILED; "
+            + "ls -la; }";
+
     private void diagnose() {
-        log("\n== Diagnose == (hard links: " + (Linux.link2symlink(this) ? "emulated" : "native") + ")");
+        log("\n== Diagnose ==");
         if (!installed()) {
             log("Install Alpine first.");
             return;
         }
-        String script = "echo '-- apk'; apk --version; cat /etc/alpine-release; cat /etc/apk/repositories; "
-                + "echo '-- network'; (wget -q -T 15 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/ && echo net-ok) || echo net-FAILED; "
-                + "echo '-- filesystem'; cd /tmp; rm -rf d; mkdir d && cd d; "
-                + "(echo x > a && echo write-ok) || echo write-FAILED; "
-                + "(ln a b && echo hardlink-ok) || echo hardlink-FAILED; "
-                + "(mv a c && echo rename-ok) || echo rename-FAILED; "
-                + "(chmod 755 c && echo chmod-ok) || echo chmod-FAILED; "
-                + "(chown 0:0 c && echo chown-ok) || echo chown-FAILED; "
-                + "(touch -d @0 c && echo utimes-ok) || echo utimes-FAILED; "
-                + "(echo y > h1 && ln h1 h2 && mv h2 h3 && echo hardlink-rename-ok) || echo hardlink-rename-FAILED; "
-                + "(ln h1 h4 && mv h1 h5 && cat h4 >/dev/null && echo rename-of-linked-ok) || echo rename-of-linked-FAILED; "
-                + "(ln -s c s && echo symlink-ok) || echo symlink-FAILED; "
-                + "(mkfifo f && echo fifo-ok) || echo fifo-FAILED; "
-                + "cd /; rm -rf /tmp/d; "
-                + "echo '-- cache dir'; mkdir -p /var/cache/apk; ls -ld /var/cache/apk; "
-                + "(echo y > /var/cache/apk/probe && mv /var/cache/apk/probe /var/cache/apk/probe2 && rm /var/cache/apk/probe2 && echo cache-ok) || echo cache-FAILED; "
-                + "echo '-- apk update'; apk update; echo \"apk exit: $?\"";
+        // leftovers of earlier runs may be unreadable inside proot, so clean them from outside
+        File old = new File(Linux.rootfs(this), "tmp");
+        File[] junk = old.listFiles((d, n) -> n.equals("d") || n.startsWith("diag."));
+        if (junk != null) for (File f : junk) deleteTree(f);
+        boolean saved = Linux.link2symlink(this);
         try {
-            int code = exec(prootCommand(script), Linux.noSeccomp(this));
-            log("exit code " + code);
+            String general = "echo '-- apk'; apk --version; cat /etc/alpine-release; "
+                    + "echo '-- network'; (wget -q -T 15 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/ && echo net-ok) || echo net-FAILED; "
+                    + "echo '-- apk update'; apk update 2>&1 | tail -3; echo \"apk exit: $?\"";
+            log("exit code " + exec(prootCommand(general), Linux.noSeccomp(this)));
+            for (boolean l2s : new boolean[]{true, false}) {
+                Linux.setLink2symlink(this, l2s);
+                log("\n-- filesystem, hard links " + (l2s ? "emulated" : "native"));
+                log("exit code " + exec(prootCommand(FS_PROBE), Linux.noSeccomp(this)));
+            }
         } catch (Exception e) {
             log("Diagnose failed: " + e);
+        } finally {
+            Linux.setLink2symlink(this, saved);
         }
+    }
+
+    private static void deleteTree(File f) {
+        File[] kids = f.isDirectory() ? f.listFiles() : null;
+        if (kids != null) for (File k : kids) deleteTree(k);
+        f.delete();
     }
 
     // ---- delete ----
