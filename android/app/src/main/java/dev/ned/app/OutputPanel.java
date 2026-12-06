@@ -66,7 +66,7 @@ final class OutputPanel extends LinearLayout {
         head.addView(small("Terminal", v -> host.runInTerminal()));
         head.addView(small("Clear", v -> {
             lines.clear();
-            adapter.notifyDataSetChanged();
+            this.adapter.notifyDataSetChanged();
         }));
         head.addView(small("✕", v -> {
             stop();
