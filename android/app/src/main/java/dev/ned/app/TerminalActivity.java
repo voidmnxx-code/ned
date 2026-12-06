@@ -96,6 +96,21 @@ public final class TerminalActivity extends Activity {
             current = TerminalSession.ALL.get(TerminalSession.ALL.size() - 1);
             refreshTabs();
         }
+        runRequested(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        setIntent(i);
+        runRequested(i);
+    }
+
+    /** The editor's Run button: types the command into the current shell. */
+    private void runRequested(Intent i) {
+        String cmd = i == null ? null : i.getStringExtra("run");
+        if (cmd == null || current == null) return;
+        i.removeExtra("run");
+        current.sendText(cmd + "\r");
     }
 
     @Override protected void onResume() {

@@ -92,6 +92,16 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         addButton(top, "New", v -> newDocument("untitled.txt", null, "", false, false));
         addButton(top, "Open", v -> openDoc());
         addButton(top, "Files", v -> togglePanel());
+        addButton(top, "Workspace", v -> {
+            File w = Linux.workspace(this);
+            if (w == null) {
+                Toast.makeText(this, "Workspace folder unavailable", Toast.LENGTH_LONG).show();
+                return;
+            }
+            panel.setLocal(w);
+            panel.setVisibility(View.VISIBLE);
+        });
+        addButton(top, "Run", v -> run());
         addButton(top, "Terminal", v -> startActivity(new Intent(this, TerminalActivity.class)));
         addButton(top, "Linux", v -> startActivity(new Intent(this, LinuxActivity.class)));
         addButton(top, "Save", v -> save());
@@ -432,6 +442,31 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(i, REQ_TREE);
+    }
+
+    /** Saves the current file and runs it in a Linux terminal (the file must live in the workspace). */
+    private void run() {
+        if (cur == null) return;
+        File w = Linux.workspace(this);
+        if (cur.uri == null || w == null || !"file".equals(cur.uri.getScheme())
+                || !cur.uri.getPath().startsWith(w.getAbsolutePath() + "/")) {
+            Toast.makeText(this, "Open or create the file from Workspace to run it", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!Linux.installed(this)) {
+            startActivity(new Intent(this, LinuxActivity.class));
+            return;
+        }
+        write(cur, cur.uri);
+        String rel = cur.uri.getPath().substring(w.getAbsolutePath().length());
+        String cmd = RunCommand.build("/workspace" + rel);
+        if (cmd == null) {
+            Toast.makeText(this, "No runner for this file type", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent i = new Intent(this, TerminalActivity.class);
+        i.putExtra("run", cmd);
+        startActivity(i);
     }
 
     private void save() {

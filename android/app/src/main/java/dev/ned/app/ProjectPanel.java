@@ -19,6 +19,7 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -59,6 +60,7 @@ final class ProjectPanel extends LinearLayout {
     private final ListView list;
     private final List<Node> visible = new ArrayList<>();
     private Uri tree;
+    private File local;       // when set, the tree is a plain folder (the Linux /workspace)
     private Node root;
 
     private final BaseAdapter adapter = new BaseAdapter() {
@@ -143,6 +145,7 @@ final class ProjectPanel extends LinearLayout {
     }
 
     private Uri docUri(Node n) {
+        if (local != null) return Uri.fromFile(new File(n.id));
         return DocumentsContract.buildDocumentUriUsingTree(tree, n.id);
     }
 
@@ -156,7 +159,25 @@ final class ProjectPanel extends LinearLayout {
         return "Project";
     }
 
+    void setLocal(File dir) {
+        local = dir;
+        tree = null;
+        root = new Node(dir.getAbsolutePath(), "workspace", true);
+        root.expanded = true;
+        title.setText("workspace");
+        loadLocal(root);
+        rebuild();
+    }
+
+    private void loadLocal(Node n) {
+        File[] fs = new File(n.id).listFiles();
+        List<Node> out = new ArrayList<>();
+        if (fs != null) for (File f : fs) out.add(new Node(f.getAbsolutePath(), f.getName(), f.isDirectory()));
+        finishLoad(n, out);
+    }
+
     void setTree(Uri t) {
+        local = null;
         tree = t;
         String id = DocumentsContract.getTreeDocumentId(t);
         root = new Node(id, queryName(DocumentsContract.buildDocumentUriUsingTree(t, id)), true);
@@ -180,6 +201,10 @@ final class ProjectPanel extends LinearLayout {
     }
 
     private void load(Node n) {
+        if (local != null) {
+            loadLocal(n);
+            return;
+        }
         if (n.loading || tree == null) return;
         n.loading = true;
         final Uri t = tree;
@@ -205,28 +230,32 @@ final class ProjectPanel extends LinearLayout {
                     Toast.makeText(act, "Cannot read folder: " + fe, Toast.LENGTH_LONG).show();
                     return;
                 }
-                Collections.sort(out, (a, b) -> {
-                    if (a.dir != b.dir) return a.dir ? -1 : 1;
-                    return a.name.toLowerCase(Locale.ROOT).compareTo(b.name.toLowerCase(Locale.ROOT));
-                });
-                Map<String, Node> old = new HashMap<>();
-                for (Node o : n.kids) old.put(o.id, o);
-                for (Node k : out) {
-                    k.parent = n;
-                    k.depth = n.depth + 1;
-                    Node o = old.get(k.id);
-                    if (o != null && o.dir && k.dir) {      // keep expansion state across refreshes
-                        k.expanded = o.expanded;
-                        k.loaded = o.loaded;
-                        k.kids = o.kids;
-                        for (Node kk : k.kids) kk.parent = k;
-                    }
-                }
-                n.kids = out;
-                n.loaded = true;
-                rebuild();
+                finishLoad(n, out);
             });
         }).start();
+    }
+
+    private void finishLoad(Node n, List<Node> out) {
+        Collections.sort(out, (a, b) -> {
+            if (a.dir != b.dir) return a.dir ? -1 : 1;
+            return a.name.toLowerCase(Locale.ROOT).compareTo(b.name.toLowerCase(Locale.ROOT));
+        });
+        Map<String, Node> old = new HashMap<>();
+        for (Node o : n.kids) old.put(o.id, o);
+        for (Node k : out) {
+            k.parent = n;
+            k.depth = n.depth + 1;
+            Node o = old.get(k.id);
+            if (o != null && o.dir && k.dir) {      // keep expansion state across refreshes
+                k.expanded = o.expanded;
+                k.loaded = o.loaded;
+                k.kids = o.kids;
+                for (Node kk : k.kids) kk.parent = k;
+            }
+        }
+        n.kids = out;
+        n.loaded = true;
+        rebuild();
     }
 
     private void refresh(Node n) {
@@ -272,6 +301,12 @@ final class ProjectPanel extends LinearLayout {
         return "application/octet-stream";
     }
 
+    private static boolean deleteTree(File f) {
+        File[] kids = f.isDirectory() ? f.listFiles() : null;
+        if (kids != null) for (File k : kids) deleteTree(k);
+        return f.delete();
+    }
+
     private void fail(Exception e) {
         Toast.makeText(act, "Failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
     }
@@ -305,6 +340,14 @@ final class ProjectPanel extends LinearLayout {
     private void create(Node dir, boolean folder) {
         prompt(folder ? "New folder" : "New file", "", name -> {
             try {
+                if (local != null) {
+                    File f = new File(dir.id, name);
+                    boolean ok = folder ? f.mkdir() : f.createNewFile();
+                    if (!ok) throw new IllegalStateException("cannot create");
+                    refresh(dir);
+                    if (!folder) host.openFile(Uri.fromFile(f));
+                    return;
+                }
                 String mime = folder ? DocumentsContract.Document.MIME_TYPE_DIR : mimeFor(name);
                 Uri u = DocumentsContract.createDocument(act.getContentResolver(), docUri(dir), mime, name);
                 if (u == null) throw new IllegalStateException("provider refused");
@@ -321,6 +364,14 @@ final class ProjectPanel extends LinearLayout {
     private void rename(Node n) {
         prompt("Rename", n.name, name -> {
             try {
+                if (local != null) {
+                    File f = new File(n.id);
+                    File g = new File(f.getParentFile(), name);
+                    if (g.exists() || !f.renameTo(g)) throw new IllegalStateException("cannot rename");
+                    if (n.parent != null) refresh(n.parent);
+                    host.fileRenamed(Uri.fromFile(f), Uri.fromFile(g), name);
+                    return;
+                }
                 Uri old = docUri(n);
                 Uri neu = DocumentsContract.renameDocument(act.getContentResolver(), old, name);
                 if (neu == null) throw new IllegalStateException("provider refused");
@@ -337,6 +388,12 @@ final class ProjectPanel extends LinearLayout {
                 .setMessage("Delete " + n.name + (n.dir ? " and everything in it?" : "?"))
                 .setPositiveButton("Delete", (d, w) -> {
                     try {
+                        if (local != null) {
+                            if (!deleteTree(new File(n.id))) throw new IllegalStateException("cannot delete");
+                            if (n.parent != null) refresh(n.parent);
+                            host.fileDeleted(Uri.fromFile(new File(n.id)));
+                            return;
+                        }
                         Uri u = docUri(n);
                         if (!DocumentsContract.deleteDocument(act.getContentResolver(), u)) {
                             throw new IllegalStateException("provider refused");
