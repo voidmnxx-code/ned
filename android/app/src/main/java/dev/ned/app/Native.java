@@ -12,6 +12,7 @@ final class Native {
     static native void free(long h);
     static native void setText(long h, String text, String ext);
     static native String getText(long h);
+    static native String outline(String text, String ext);
     static native int lineCount(long h);
     static native String line(long h, int i);
     static native void insert(long h, String s);

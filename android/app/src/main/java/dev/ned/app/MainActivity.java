@@ -105,6 +105,8 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         });
         addButton(top, "Run", v -> run());
         addButton(top, "Git", v -> gitMenu());
+        addButton(top, "Symbols", v -> showSymbols());
+        addButton(top, "Def", v -> goToDefinition());
         addButton(top, "Terminal", v -> startActivity(new Intent(this, TerminalActivity.class)));
         addButton(top, "Linux", v -> startActivity(new Intent(this, LinuxActivity.class)));
         addButton(top, "Save", v -> save());
@@ -461,6 +463,150 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(i, REQ_TREE);
+    }
+
+    // ---------------------------------------------------------------- symbols and go to definition
+
+    private static String extOf(String name) {
+        int dot = name == null ? -1 : name.lastIndexOf('.');
+        return dot < 0 ? "" : name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** Each entry: {line, kind, name}. */
+    private static List<String[]> outline(String text, String name) {
+        List<String[]> out = new ArrayList<>();
+        String s = Native.outline(text, extOf(name));
+        if (s == null) return out;
+        for (String l : s.split("\n")) {
+            String[] p = l.split("\t", 3);
+            if (p.length == 3) out.add(p);
+        }
+        return out;
+    }
+
+    private void showSymbols() {
+        if (cur == null) return;
+        final List<String[]> syms = outline(Native.getText(cur.h), cur.name);
+        if (syms.isEmpty()) {
+            Toast.makeText(this, "No symbols found in " + cur.name, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[syms.size()];
+        for (int i = 0; i < labels.length; i++) {
+            String[] s = syms.get(i);
+            labels[i] = s[1] + "  " + s[2] + "   :" + (Integer.parseInt(s[0]) + 1);
+        }
+        new AlertDialog.Builder(this).setTitle("Symbols in " + cur.name).setItems(labels, (d, i) ->
+                ev.gotoLine(Integer.parseInt(syms.get(i)[0]), 0)).show();
+    }
+
+    private String wordAtCursor() {
+        if (cur == null) return "";
+        String line = Native.line(cur.h, Native.cursorLine(cur.h));
+        int col = Math.min(Native.cursorCol(cur.h), line.length());
+        int a = col, b = col;
+        while (a > 0 && isIdent(line.charAt(a - 1))) a--;
+        while (b < line.length() && isIdent(line.charAt(b))) b++;
+        return line.substring(a, b);
+    }
+
+    private static boolean isIdent(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
+    }
+
+    /** A place a symbol is defined: either an open tab or a workspace file. */
+    private static final class Hit {
+        Doc doc;
+        File file;
+        int line;
+        String label;
+    }
+
+    private void goToDefinition() {
+        final String word = wordAtCursor();
+        if (word.isEmpty()) {
+            Toast.makeText(this, "Put the cursor on a name first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final List<Hit> hits = new ArrayList<>();
+        final java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Doc d : docs) {
+            for (String[] s : outline(Native.getText(d.h), d.name)) {
+                if (s[2].equals(word)) {
+                    Hit h = new Hit();
+                    h.doc = d;
+                    h.line = Integer.parseInt(s[0]);
+                    h.label = s[1] + "  " + d.name + ":" + (h.line + 1);
+                    hits.add(h);
+                }
+            }
+            if (d.uri != null && "file".equals(d.uri.getScheme())) seen.add(d.uri.getPath());
+        }
+        final File ws = Linux.workspace(this);
+        new Thread(() -> {
+            if (ws != null) scanWorkspace(ws, ws, word, seen, hits, new int[]{0});
+            runOnUiThread(() -> showHits(word, hits));
+        }).start();
+    }
+
+    private void scanWorkspace(File root, File dir, String word, java.util.Set<String> skip, List<Hit> hits, int[] budget) {
+        File[] fs = dir.listFiles();
+        if (fs == null) return;
+        for (File f : fs) {
+            if (budget[0] > 1500) return;
+            String n = f.getName();
+            if (f.isDirectory()) {
+                if (n.startsWith(".") || n.equals("node_modules") || n.equals("target") || n.equals("build")) continue;
+                scanWorkspace(root, f, word, skip, hits, budget);
+            } else if (!skip.contains(f.getAbsolutePath()) && f.length() < 512 * 1024 && !extOf(n).isEmpty()) {
+                budget[0]++;
+                try {
+                    byte[] b = new byte[(int) f.length()];
+                    try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                        int off = 0;
+                        while (off < b.length) {
+                            int k = in.read(b, off, b.length - off);
+                            if (k < 0) break;
+                            off += k;
+                        }
+                    }
+                    String text = new String(b, StandardCharsets.UTF_8);
+                    if (!text.contains(word)) continue;
+                    for (String[] s : outline(text, n)) {
+                        if (s[2].equals(word)) {
+                            Hit h = new Hit();
+                            h.file = f;
+                            h.line = Integer.parseInt(s[0]);
+                            h.label = s[1] + "  " + f.getAbsolutePath().substring(root.getAbsolutePath().length() + 1) + ":" + (h.line + 1);
+                            synchronized (hits) { hits.add(h); }
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // unreadable file: skip
+                }
+            }
+        }
+    }
+
+    private void jump(Hit h) {
+        if (h.doc != null) {
+            switchTo(h.doc);
+        } else {
+            openUri(Uri.fromFile(h.file));
+        }
+        ev.gotoLine(h.line, 0);
+    }
+
+    private void showHits(String word, List<Hit> hits) {
+        if (hits.isEmpty()) {
+            Toast.makeText(this, "No definition of " + word + " found", Toast.LENGTH_SHORT).show();
+        } else if (hits.size() == 1) {
+            jump(hits.get(0));
+        } else {
+            String[] labels = new String[hits.size()];
+            for (int i = 0; i < labels.length; i++) labels[i] = hits.get(i).label;
+            new AlertDialog.Builder(this).setTitle("Definitions of " + word).setItems(labels, (d, i) -> jump(hits.get(i))).show();
+        }
     }
 
     // ---------------------------------------------------------------- Git (runs in the output panel)

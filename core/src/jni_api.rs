@@ -52,6 +52,17 @@ pub extern "system" fn Java_dev_ned_app_Native_getText(mut env: JNIEnv, _c: JCla
     }
 }
 
+/// Outline of `text` as lines of `line<TAB>kind<TAB>name` (0-based lines).
+#[no_mangle]
+pub extern "system" fn Java_dev_ned_app_Native_outline(mut env: JNIEnv, _c: JClass, text: JString, ext: JString) -> jstring {
+    let (Some(t), Some(x)) = (read(&mut env, &text), read(&mut env, &ext)) else { return null_mut() };
+    let mut out = String::new();
+    for s in crate::symbols::outline(&x, &t) {
+        out.push_str(&format!("{}\t{}\t{}\n", s.line, s.kind, s.name));
+    }
+    to_jstring(&mut env, &out)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_dev_ned_app_Native_lineCount(_e: JNIEnv, _c: JClass, h: jlong) -> jint {
     ed(h).map(|e| e.line_count() as jint).unwrap_or(1)
