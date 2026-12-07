@@ -137,6 +137,11 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         panel.setVisibility(View.GONE);
         panel.setElevation(dp(8));
         body.addView(panel, new FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
+        sugRow = new LinearLayout(this);
+        sugScroll = scroller(sugRow);
+        sugScroll.setVisibility(View.GONE);
+        sugScroll.setElevation(dp(6));
+        body.addView(sugScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         output = new OutputPanel(this, new OutputPanel.Host() {
@@ -170,10 +175,6 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         String[] syms = {"{", "}", "(", ")", "[", "]", ";", ":", "\"", "'", "=", "<", ">", "/", "\\", "|",
                 "&", "!", "#", "_", "-", "+", "*", "$", "%", "?", "~", "`", "@", "^", ".", ","};
         for (String s : syms) addButton(keys, s, v -> ev.typeText(s));
-        sugRow = new LinearLayout(this);
-        sugScroll = scroller(sugRow);
-        sugScroll.setMinimumHeight(dp(40));
-        root.addView(sugScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
         root.addView(scroller(keys));
 
         status = new TextView(this);
@@ -476,6 +477,7 @@ public final class MainActivity extends Activity implements EditorView.Listener,
 
     private void refreshSuggestions() {
         sugRow.removeAllViews();
+        sugScroll.setVisibility(View.GONE);
         if (cur == null) return;
         String line = Native.line(cur.h, Native.cursorLine(cur.h));
         int col = Math.min(Native.cursorCol(cur.h), line.length());
@@ -504,6 +506,7 @@ public final class MainActivity extends Activity implements EditorView.Listener,
                 ev.requestFocus();
             });
         }
+        sugScroll.setVisibility(found.isEmpty() ? View.GONE : View.VISIBLE);
         sugScroll.scrollTo(0, 0);
     }
 

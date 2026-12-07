@@ -43,7 +43,11 @@ final class TerminalView extends View implements TerminalSession.Listener {
     private int offset;                 // lines scrolled back
     private float scrollAccum;
     private int composing;
-    private int selA = -1, selB = -1;   // selected view rows
+    private int selA = -1, selB = -1;   // selected cells (row * cols + col)
+    private final android.view.ScaleGestureDetector pinch;
+    private float textSp = 13;
+    /** Called with the new size when the user zooms with two fingers. */
+    java.util.function.Consumer<Float> zoomListener;
     private boolean selecting;
 
     /** One-shot modifiers toggled by the on-screen Ctrl/Alt keys. */
@@ -56,6 +60,17 @@ final class TerminalView extends View implements TerminalSession.Listener {
         setFocusable(true);
         setFocusableInTouchMode(true);
         setTextSizeSp(13);
+        pinch = new android.view.ScaleGestureDetector(ctx, new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override public boolean onScale(android.view.ScaleGestureDetector d) {
+                float sp = Math.max(8f, Math.min(28f, textSp * d.getScaleFactor()));
+                if (Math.round(sp * 2) != Math.round(textSp * 2)) {
+                    setTextSizeSp(sp);
+                    if (zoomListener != null) zoomListener.accept(sp);
+                    return true;
+                }
+                return false;       // keep accumulating until the size really changes
+            }
+        });
         gestures = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) {
                 return true;
@@ -79,7 +94,7 @@ final class TerminalView extends View implements TerminalSession.Listener {
                 return true;
             }
             @Override public void onLongPress(MotionEvent e) {
-                selA = selB = rowAt(e.getY());
+                selA = selB = cellAt(e.getX(), e.getY());
                 selecting = true;
                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
                 invalidate();
@@ -90,6 +105,7 @@ final class TerminalView extends View implements TerminalSession.Listener {
     // ---- sizing ----
 
     void setTextSizeSp(float sp) {
+        textSp = sp;
         paint.setTypeface(mono);
         paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics()));
         Paint.FontMetrics fm = paint.getFontMetrics();
@@ -210,9 +226,14 @@ final class TerminalView extends View implements TerminalSession.Listener {
                 }
                 c0 = c1;
             }
-            if (r >= Math.min(selA, selB) && r <= Math.max(selA, selB) && selA >= 0) {
-                fill.setColor(SELECTION);
-                cv.drawRect(0, y, cols * cellW, y + cellH, fill);
+            if (selA >= 0) {
+                int lo = Math.min(selA, selB), hi = Math.max(selA, selB);
+                if (r >= lo / cols && r <= hi / cols) {
+                    int from = r == lo / cols ? lo % cols : 0;
+                    int to = r == hi / cols ? hi % cols + 1 : cols;
+                    fill.setColor(SELECTION);
+                    cv.drawRect(from * cellW, y, to * cellW, y + cellH, fill);
+                }
             }
             int c = 0;
             while (c < cols) {
@@ -260,6 +281,11 @@ final class TerminalView extends View implements TerminalSession.Listener {
         return Math.max(0, Math.min(rows - 1, (int) (y / cellH)));
     }
 
+    private int cellAt(float x, float y) {
+        int c = Math.max(0, Math.min(cols - 1, (int) (x / cellW)));
+        return rowAt(y) * cols + c;
+    }
+
     private void scrollLines(int lines) {
         if (lastState[6] == 1) {            // alternate screen (less, vim...): swipes become arrow keys
             String key = (lastState[4] == 1 ? "\u001bO" : "\u001b[") + (lines > 0 ? "B" : "A");
@@ -271,11 +297,16 @@ final class TerminalView extends View implements TerminalSession.Listener {
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
+        pinch.onTouchEvent(e);
+        if (pinch.isInProgress() || e.getPointerCount() > 1) {
+            selecting = false;
+            return true;
+        }
         gestures.onTouchEvent(e);
         if (selecting) {
             int a = e.getActionMasked();
             if (a == MotionEvent.ACTION_MOVE) {
-                selB = rowAt(e.getY());
+                selB = cellAt(e.getX(), e.getY());
                 invalidate();
             } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                 selecting = false;
@@ -287,9 +318,12 @@ final class TerminalView extends View implements TerminalSession.Listener {
     String selectedText() {
         if (selA < 0) return "";
         StringBuilder sb = new StringBuilder();
-        for (int r = Math.min(selA, selB); r <= Math.max(selA, selB) && r < rows; r++) {
+        int lo = Math.min(selA, selB), hi = Math.max(selA, selB);
+        for (int r = lo / cols; r <= hi / cols && r < rows; r++) {
             StringBuilder line = new StringBuilder();
-            for (int c = 0; c < cols; c++) {
+            int from = r == lo / cols ? lo % cols : 0;
+            int to = r == hi / cols ? hi % cols + 1 : cols;
+            for (int c = from; c < to; c++) {
                 int ch = cells[(r * cols + c) * 4];
                 if (ch == 0) continue;
                 line.appendCodePoint(ch);
@@ -297,7 +331,7 @@ final class TerminalView extends View implements TerminalSession.Listener {
             int len = line.length();
             while (len > 0 && line.charAt(len - 1) == ' ') len--;
             sb.append(line, 0, len);
-            if (r < Math.max(selA, selB)) sb.append('\n');
+            if (r < hi / cols) sb.append('\n');
         }
         return sb.toString();
     }

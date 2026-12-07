@@ -54,6 +54,10 @@ public final class TerminalActivity extends Activity {
 
         tv = new TerminalView(this);
         tv.setTextSizeSp(fontSp);
+        tv.zoomListener = sp -> {
+            fontSp = sp;
+            getSharedPreferences("linux", Context.MODE_PRIVATE).edit().putFloat("fontSp", sp).apply();
+        };
         tv.modifierListener = this::updateModifierButtons;
         root.addView(tv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
