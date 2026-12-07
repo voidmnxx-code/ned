@@ -51,6 +51,8 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         boolean crlf;
         int savedVersion;
         float sx, sy;
+        java.util.Set<String> words;
+        int wordsVersion = -1;
         LinearLayout tab;
         TextView label;
 
@@ -68,6 +70,10 @@ public final class MainActivity extends Activity implements EditorView.Listener,
     private HorizontalScrollView tabScroll;
     private ProjectPanel panel;
     private OutputPanel output;
+    private LinearLayout sugRow;
+    private HorizontalScrollView sugScroll;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable sugTask = this::refreshSuggestions;
     private String lastRun;
     private LinearLayout findBar;
     private EditText findField, replaceField;
@@ -164,6 +170,10 @@ public final class MainActivity extends Activity implements EditorView.Listener,
         String[] syms = {"{", "}", "(", ")", "[", "]", ";", ":", "\"", "'", "=", "<", ">", "/", "\\", "|",
                 "&", "!", "#", "_", "-", "+", "*", "$", "%", "?", "~", "`", "@", "^", ".", ","};
         for (String s : syms) addButton(keys, s, v -> ev.typeText(s));
+        sugRow = new LinearLayout(this);
+        sugScroll = scroller(sugRow);
+        sugScroll.setMinimumHeight(dp(40));
+        root.addView(sugScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
         root.addView(scroller(keys));
 
         status = new TextView(this);
@@ -441,6 +451,60 @@ public final class MainActivity extends Activity implements EditorView.Listener,
 
     @Override public void onChanged() {
         updateStatus();
+        ui.removeCallbacks(sugTask);
+        ui.postDelayed(sugTask, 120);
+    }
+
+    // ---------------------------------------------------------------- word completion
+
+    private static final java.util.regex.Pattern WORD = java.util.regex.Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]{2,}");
+
+    private java.util.Set<String> wordsOf(Doc d) {
+        int v = Native.version(d.h);
+        if (d.words == null || d.wordsVersion != v) {
+            java.util.Set<String> set = new java.util.HashSet<>();
+            String t = Native.getText(d.h);
+            if (t != null && t.length() < 400_000) {
+                java.util.regex.Matcher m = WORD.matcher(t);
+                while (m.find() && set.size() < 20_000) set.add(m.group());
+            }
+            d.words = set;
+            d.wordsVersion = v;
+        }
+        return d.words;
+    }
+
+    private void refreshSuggestions() {
+        sugRow.removeAllViews();
+        if (cur == null) return;
+        String line = Native.line(cur.h, Native.cursorLine(cur.h));
+        int col = Math.min(Native.cursorCol(cur.h), line.length());
+        if (col < line.length() && isIdent(line.charAt(col))) return;      // cursor is inside a word
+        int a = col;
+        while (a > 0 && isIdent(line.charAt(a - 1))) a--;
+        final String prefix = line.substring(a, col);
+        if (prefix.length() < 2) return;
+        java.util.Set<String> all = new java.util.HashSet<>();
+        for (Doc d : docs) all.addAll(wordsOf(d));
+        List<String> found = new ArrayList<>();
+        String low = prefix.toLowerCase(java.util.Locale.ROOT);
+        for (String w : all) {
+            if (!w.equals(prefix) && w.regionMatches(true, 0, prefix, 0, prefix.length()) && w.length() > prefix.length()) found.add(w);
+        }
+        java.util.Collections.sort(found, (x, y) -> {
+            boolean xs = x.startsWith(prefix), ys = y.startsWith(prefix);
+            if (xs != ys) return xs ? -1 : 1;
+            if (x.length() != y.length()) return x.length() - y.length();
+            return x.compareTo(y);
+        });
+        for (int i = 0; i < Math.min(found.size(), 10); i++) {
+            final String w = found.get(i);
+            addButton(sugRow, w, v -> {
+                ev.typeText(w.substring(prefix.length()));
+                ev.requestFocus();
+            });
+        }
+        sugScroll.scrollTo(0, 0);
     }
 
     @Override public void onSaveRequested() {
