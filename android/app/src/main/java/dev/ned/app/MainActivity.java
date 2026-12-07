@@ -467,11 +467,6 @@ public final class MainActivity extends Activity implements EditorView.Listener,
 
     // ---------------------------------------------------------------- symbols and go to definition
 
-    private static String extOf(String name) {
-        int dot = name == null ? -1 : name.lastIndexOf('.');
-        return dot < 0 ? "" : name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
-    }
-
     /** Each entry: {line, kind, name}. */
     private static List<String[]> outline(String text, String name) {
         List<String[]> out = new ArrayList<>();
