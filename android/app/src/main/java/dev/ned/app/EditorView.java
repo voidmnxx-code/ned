@@ -41,6 +41,10 @@ final class EditorView extends View {
     private float gutterW, offX, offY, maxLineW;
     private int composing;
     private boolean selecting;
+    private SelMenu menu;
+    private int dragging = -1;                  // 0: start handle, 1: end handle
+    private int[] fixed = new int[2];           // the end that stays put while a handle moves
+    private final float handleR;
     /** Toggled by the on-screen Shift button: arrow keys extend the selection while true. */
     boolean shiftSticky;
     private final GestureDetector gestures;
@@ -56,6 +60,11 @@ final class EditorView extends View {
         Paint.FontMetrics fm = text.getFontMetrics();
         lineH = fm.descent - fm.ascent + dp(3);
         baseOff = -fm.ascent + dp(1.5f);
+        handleR = dp(9);
+        menu = new SelMenu(this, new String[]{"Cut", "Copy", "Paste", "Select all", "Undo"}, new SelMenu.Host() {
+            @Override public void rect(android.graphics.Rect out) { selectionRect(out); }
+            @Override public void item(int i) { menuItem(i); }
+        });
         scroller = new OverScroller(ctx);
         gestures = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) {
@@ -67,6 +76,7 @@ final class EditorView extends View {
                 offY += dy;
                 clampScroll();
                 invalidate();
+                menu.moved();
                 return true;
             }
             @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
@@ -82,6 +92,7 @@ final class EditorView extends View {
                 composing = 0;
                 performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
                 changed();
+                menu.show();
             }
             @Override public boolean onSingleTapUp(MotionEvent e) {
                 requestFocus();
@@ -160,7 +171,46 @@ final class EditorView extends View {
     void doBackspace() { if (h != 0) { Native.backspace(h); changed(); } }
     void doDelete() { if (h != 0) { Native.deleteFwd(h); changed(); } }
 
+    /** Pixel position of a {line, col} point: x of the caret, y of the bottom of the line. */
+    private float[] pointOf(int line, int col) {
+        String s = Native.line(h, line);
+        if (s == null) s = "";
+        float x = gutterW + dp(6) - offX + text.measureText(s, 0, cpToIndex(s, 0, col));
+        return new float[]{x, (line + 1) * lineH - offY};
+    }
+
+    private void selectionRect(android.graphics.Rect out) {
+        int[] sel = h == 0 ? null : Native.selection(h);
+        if (sel == null || sel.length != 4) {
+            out.set(0, 0, 1, 1);
+            return;
+        }
+        float[] a = pointOf(sel[0], sel[1]), b = pointOf(sel[2], sel[3]);
+        float left = sel[0] == sel[2] ? Math.min(a[0], b[0]) : gutterW;
+        float right = sel[0] == sel[2] ? Math.max(a[0], b[0]) : getWidth();
+        out.set((int) left, (int) (a[1] - lineH), (int) right, (int) (b[1] + handleR * 3));
+        out.intersect(0, 0, getWidth(), getHeight());
+    }
+
+    private void menuItem(int i) {
+        switch (i) {
+            case 0: cut(); menu.finish(); break;
+            case 1:
+                copy();
+                if (h != 0) Native.setCursor(h, Native.cursorLine(h), Native.cursorCol(h), false);
+                menu.finish();
+                changed();
+                break;
+            case 2: paste(); menu.finish(); break;
+            case 3: selectAll(); menu.show(); break;
+            default: doUndo(); menu.finish(); break;
+        }
+    }
+
     private void changed() {
+        if (menu.active()) {
+            if (hasSelection()) menu.moved(); else menu.finish();
+        }
         ensureCursorVisible();
         invalidate();
         if (listener != null) listener.onChanged();
@@ -372,6 +422,12 @@ final class EditorView extends View {
         }
         c.restore();
 
+        if (sel != null && sel.length == 4) {
+            float[] a = pointOf(sel[0], sel[1]), b = pointOf(sel[2], sel[3]);
+            if (a[0] >= gutterW - 1) SelMenu.drawHandle(c, fill, a[0], a[1], handleR);
+            if (b[0] >= gutterW - 1) SelMenu.drawHandle(c, fill, b[0], b[1], handleR);
+        }
+
         fill.setColor(GUTTER_BG);
         c.drawRect(0, 0, gutterW, getHeight(), fill);
         text.setTextAlign(Paint.Align.RIGHT);
@@ -387,7 +443,53 @@ final class EditorView extends View {
         ensureCursorVisible();
     }
 
+    /** 0 / 1 when the touch is on the start / end handle of the current selection, else -1. */
+    private int handleAt(float x, float y) {
+        int[] sel = h == 0 ? null : Native.selection(h);
+        if (sel == null || sel.length != 4) return -1;
+        float[] a = pointOf(sel[0], sel[1]), b = pointOf(sel[2], sel[3]);
+        float reach = dp(26);
+        float da = dist(x, y, a[0], a[1] + handleR * 1.5f), db = dist(x, y, b[0], b[1] + handleR * 1.5f);
+        if (Math.min(da, db) > reach) return -1;
+        if (da == db) return 1;
+        if (da < db) {
+            fixed[0] = sel[2];
+            fixed[1] = sel[3];
+            return 0;
+        }
+        fixed[0] = sel[0];
+        fixed[1] = sel[1];
+        return 1;
+    }
+
+    private static float dist(float x0, float y0, float x1, float y1) {
+        return (float) Math.hypot(x0 - x1, y0 - y1);
+    }
+
     @Override public boolean onTouchEvent(MotionEvent e) {
+        int act = e.getActionMasked();
+        if (act == MotionEvent.ACTION_DOWN && h != 0) {
+            dragging = handleAt(e.getX(), e.getY());
+            if (dragging == 1 && hasSelection()) {
+                int[] sel = Native.selection(h);
+                fixed[0] = sel[0];
+                fixed[1] = sel[1];
+            }
+            if (dragging >= 0) menu.hideWhileDragging();
+        }
+        if (dragging >= 0 && h != 0) {
+            if (act == MotionEvent.ACTION_MOVE) {
+                // the finger sits below the handle, so aim a little above it
+                int[] p = hit(e.getX(), e.getY() - handleR * 2.5f);
+                Native.setCursor(h, fixed[0], fixed[1], false);
+                Native.setCursor(h, p[0], p[1], true);
+                changed();
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                dragging = -1;
+                menu.unhide();
+            }
+            return true;
+        }
         gestures.onTouchEvent(e);
         if (selecting && h != 0) {
             int a = e.getActionMasked();

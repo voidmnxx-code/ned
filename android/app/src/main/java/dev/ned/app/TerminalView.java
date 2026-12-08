@@ -45,6 +45,10 @@ final class TerminalView extends View implements TerminalSession.Listener {
     private int composing;
     private int selA = -1, selB = -1;   // selected cells (row * cols + col)
     private final android.view.ScaleGestureDetector pinch;
+    private SelMenu menu;
+    private int dragging = -1;                  // 0: start handle, 1: end handle
+    private int fixedCell;
+    private float handleR;
     private float textSp = 13;
     /** Called with the new size when the user zooms with two fingers. */
     java.util.function.Consumer<Float> zoomListener;
@@ -59,6 +63,11 @@ final class TerminalView extends View implements TerminalSession.Listener {
         mono = Fonts.mono(ctx);
         setFocusable(true);
         setFocusableInTouchMode(true);
+        handleR = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 9, getResources().getDisplayMetrics());
+        menu = new SelMenu(this, new String[]{"Copy", "Paste", "Select all"}, new SelMenu.Host() {
+            @Override public void rect(android.graphics.Rect out) { selectionRect(out); }
+            @Override public void item(int i) { menuItem(i); }
+        });
         setTextSizeSp(13);
         pinch = new android.view.ScaleGestureDetector(ctx, new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(android.view.ScaleGestureDetector d) {
@@ -273,12 +282,65 @@ final class TerminalView extends View implements TerminalSession.Listener {
             fill.setColor(CURSOR);
             cv.drawRect(st[1] * cellW, st[0] * cellH, (st[1] + (wide ? 2 : 1)) * cellW, (st[0] + 1) * cellH, fill);
         }
+        if (selA >= 0) {
+            int lo = Math.min(selA, selB), hi = Math.max(selA, selB);
+            SelMenu.drawHandle(cv, fill, (lo % cols) * cellW, (lo / cols + 1) * cellH, handleR);
+            SelMenu.drawHandle(cv, fill, (hi % cols + 1) * cellW, (hi / cols + 1) * cellH, handleR);
+        } else if (menu.active()) {
+            post(menu::finish);
+        }
     }
 
     // ---- scrolling / selection ----
 
     private int rowAt(float y) {
         return Math.max(0, Math.min(rows - 1, (int) (y / cellH)));
+    }
+
+    private void selectionRect(android.graphics.Rect out) {
+        if (selA < 0) {
+            out.set(0, 0, 1, 1);
+            return;
+        }
+        int lo = Math.min(selA, selB), hi = Math.max(selA, selB);
+        boolean one = lo / cols == hi / cols;
+        out.set((int) (one ? (lo % cols) * cellW : 0), (int) ((lo / cols) * cellH),
+                (int) (one ? (hi % cols + 1) * cellW : getWidth()), (int) ((hi / cols + 1) * cellH + handleR * 3));
+        out.intersect(0, 0, getWidth(), getHeight());
+    }
+
+    private void menuItem(int i) {
+        if (i == 0) {
+            copySelection();
+            menu.finish();
+        } else if (i == 1) {
+            selA = selB = -1;
+            paste();
+            menu.finish();
+            invalidate();
+        } else {
+            selA = 0;
+            selB = rows * cols - 1;
+            invalidate();
+            menu.show();
+        }
+    }
+
+    /** 0 / 1 when the touch is on the start / end handle, else -1; sets the cell that stays fixed. */
+    private int handleAt(float x, float y) {
+        if (selA < 0) return -1;
+        int lo = Math.min(selA, selB), hi = Math.max(selA, selB);
+        float sx = (lo % cols) * cellW, sy = (lo / cols + 1) * cellH + handleR * 1.5f;
+        float ex = (hi % cols + 1) * cellW, ey = (hi / cols + 1) * cellH + handleR * 1.5f;
+        float reach = handleR * 3;
+        double ds = Math.hypot(x - sx, y - sy), de = Math.hypot(x - ex, y - ey);
+        if (Math.min(ds, de) > reach) return -1;
+        if (ds < de) {
+            fixedCell = hi;
+            return 0;
+        }
+        fixedCell = lo;
+        return 1;
     }
 
     private int cellAt(float x, float y) {
@@ -302,6 +364,22 @@ final class TerminalView extends View implements TerminalSession.Listener {
             selecting = false;
             return true;
         }
+        int act = e.getActionMasked();
+        if (act == MotionEvent.ACTION_DOWN) {
+            dragging = handleAt(e.getX(), e.getY());
+            if (dragging >= 0) menu.hideWhileDragging();
+        }
+        if (dragging >= 0) {
+            if (act == MotionEvent.ACTION_MOVE) {
+                selA = fixedCell;
+                selB = cellAt(e.getX(), e.getY() - handleR * 2.5f);
+                invalidate();
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                dragging = -1;
+                menu.unhide();
+            }
+            return true;
+        }
         gestures.onTouchEvent(e);
         if (selecting) {
             int a = e.getActionMasked();
@@ -310,6 +388,7 @@ final class TerminalView extends View implements TerminalSession.Listener {
                 invalidate();
             } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                 selecting = false;
+                if (selA >= 0) menu.show();
             }
         }
         return true;
